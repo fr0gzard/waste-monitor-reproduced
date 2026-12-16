@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+
+# Raw and generated data stay out of Git. Keep the README that describes it.
+data/*
+!data/README.md
+
+# Model weights and training runs
+models/*
+!models/README.md
+runs/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.ckpt
+
+# Local media and exports
+*.mp4
+*.mov
+*.avi
+*.zip
+
+.DS_Store
+.idea/
+.vscode/
