@@ -1,6 +1,6 @@
 import unittest
 
-from emov2_waste import EventFuser, SensorReading, TrackedObject
+from waste_monitor import EventFuser, SensorReading, TrackedObject
 
 
 class EventFuserTests(unittest.TestCase):

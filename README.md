@@ -1,4 +1,4 @@
-# EMOv2 Waste Monitor
+# waste-monitor
 
 Offline follow-up to my ITS thesis, *Rancang Bangun Sistem Integrasi Data
 Sensor untuk Monitoring Real-Time pada Sistem Pengolahan Sampah*.
@@ -44,7 +44,7 @@ one object from being counted in every frame.
 - `docs/` project brief and decisions
 - `models/` model notes; weights are not committed by default
 - `reports/` measured results only
-- `src/emov2_waste/` Python package
+- `src/waste_monitor/` Python package
 - `tests/` unit tests
 
 See [the project brief](docs/project-brief.md).

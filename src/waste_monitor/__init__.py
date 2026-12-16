@@ -1,4 +1,4 @@
-"""EMOv2 waste monitoring package."""
+"""waste-monitor package."""
 
 from .events import EventFuser, SensorReading, TrackedObject, WasteEvent
 

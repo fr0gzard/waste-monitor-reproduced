@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "emov2-waste-monitor"
+name = "waste-monitor"
 version = "0.1.0"
 description = "Offline EMOv2 waste segmentation, tracking, and sensor-event fusion"
 readme = "README.md"
