@@ -1,0 +1,23 @@
+# Decisions stay null until they are actually made.
+dataset:
+  name: null
+  classes: []
+  split_by: session_or_object_instance
+
+model:
+  backbone: null # EMOv2-2M or EMOv2-5M
+  input_size_px: 416
+  baseline: null
+
+sensors:
+  source: null # recorded or simulated
+  min_weight_delta_g: null
+  max_time_gap_s: null
+
+evaluation:
+  metrics:
+    - box_mAP
+    - mask_mAP
+    - per_class_failures
+    - measured_latency
+    - event_accuracy
