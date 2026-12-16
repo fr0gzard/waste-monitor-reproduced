@@ -36,7 +36,9 @@ latency results from the original bin.
 - Mask annotation time.
 - Latency on the available test device.
 - Camera field of view.
-- Public EMOv2 code licence, which must be checked before reuse.
+- Public EMOv2 code has no licence (checked 16 December 2026,
+  github.com/zhangzjn/EMOv2: no licence file), so the backbone is
+  reimplemented from the paper rather than copied.
 
 ## First step
 

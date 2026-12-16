@@ -58,5 +58,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 ## Credit and licence
 
 EMOv2 is prior published work and will be credited in the implementation.
-The public code licence must be checked before any code is reused. This
-repository does not yet contain EMOv2 code and has no licence chosen.
+Checked 16 December 2026: the authors' repository
+(github.com/zhangzjn/EMOv2) has no licence file, so its code is not copied
+into this repository. The backbone will be reimplemented from the paper.
+This repository does not yet contain EMOv2 code and has no licence chosen.
