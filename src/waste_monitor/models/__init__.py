@@ -10,9 +10,11 @@ from .emov2 import (
 )
 from .fpn_proto_seg import (
     AnchorFreeSegHead,
+    C3k2Block,
     EMOv2InstanceSegmenter,
     FeaturePyramidNeck,
     FrameDetections,
+    PANetNeck,
     ProtoMaskHead,
     SegmentationOutput,
     assemble_masks,
@@ -24,6 +26,7 @@ from .fpn_proto_seg import (
 
 __all__ = [
     "AnchorFreeSegHead",
+    "C3k2Block",
     "EMOv2Backbone",
     "EMOv2Classifier",
     "EMOv2Config",
@@ -31,6 +34,7 @@ __all__ = [
     "FeaturePyramidNeck",
     "FrameDetections",
     "I2RMB",
+    "PANetNeck",
     "ProtoMaskHead",
     "SegmentationOutput",
     "SpanningExpandedWindowAttention",

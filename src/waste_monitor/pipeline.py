@@ -9,7 +9,7 @@ import torch
 
 from .events import EventFuser, SensorReading, WasteEvent
 from .models.fpn_proto_seg import EMOv2InstanceSegmenter, FrameDetections
-from .tracking import IoUTracker, TrackedDetection
+from .tracking import BoTSORTTracker, IoUTracker, TrackedDetection
 
 
 @dataclass
@@ -23,18 +23,20 @@ class FrameResult:
 
 
 class WasteMonitorPipeline:
-    """Runs EMOv2 instance segmentation -> IoU tracking -> sensor EventFuser."""
+    """Runs EMOv2 instance segmentation -> BoT-SORT/IoU tracking -> sensor EventFuser."""
 
     def __init__(
         self,
         model: EMOv2InstanceSegmenter,
-        tracker: IoUTracker,
+        tracker: BoTSORTTracker | IoUTracker,
         fuser: EventFuser,
         *,
         device: str | torch.device | None = None,
         conf_threshold: float = 0.25,
+        nms_free: bool = True,
         nms_threshold: float = 0.5,
         mask_threshold: float = 0.5,
+        mask_nms_threshold: float | None = None,
         max_detections: int = 100,
     ) -> None:
         self.device = (
@@ -46,8 +48,10 @@ class WasteMonitorPipeline:
         self.tracker = tracker
         self.fuser = fuser
         self.conf_threshold = conf_threshold
+        self.nms_free = nms_free
         self.nms_threshold = nms_threshold
         self.mask_threshold = mask_threshold
+        self.mask_nms_threshold = mask_nms_threshold
         self.max_detections = max_detections
 
     @torch.no_grad()
@@ -71,17 +75,19 @@ class WasteMonitorPipeline:
         detections = self.model.predict(
             batch,
             conf_threshold=self.conf_threshold,
+            nms_free=self.nms_free,
             nms_threshold=self.nms_threshold,
             mask_threshold=self.mask_threshold,
+            mask_nms_threshold=self.mask_nms_threshold,
             max_detections=self.max_detections,
         )[0]
-        tracks = self.tracker.update(detections, timestamp_s=timestamp_s)
+        tracks = self.tracker.update(
+            detections, timestamp_s=timestamp_s, frame_image=image
+        )
 
         events: list[WasteEvent] = []
         used = consumed_reading_indices if consumed_reading_indices is not None else set()
 
-        # Sort candidate (track, reading) pairs by temporal closeness so each
-        # reading confirms at most one track and each track confirms at most once.
         pairs: list[tuple[float, TrackedDetection, int, SensorReading]] = []
         for track in tracks:
             for r_idx, reading in enumerate(readings):

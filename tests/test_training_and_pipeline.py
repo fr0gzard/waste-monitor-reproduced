@@ -8,6 +8,7 @@ import torch
 
 from dummy_data import DummyInstanceDataset, TEST_CLASSES
 from waste_monitor import (
+    BoTSORTTracker,
     COCOInstanceDataset,
     EMOv2Config,
     EMOv2InstanceSegmenter,
@@ -171,7 +172,44 @@ class TrainingAndPipelineTests(unittest.TestCase):
             optimizer.step()
             losses.append(float(breakdown.total.item()))
 
+        self.assertGreater(breakdown.num_positives, 0)
+        self.assertGreater(breakdown.o2o_loss, 0.0)
         self.assertLess(losses[-1], losses[0])
+
+    def test_botsort_temporal_smoothing_and_occlusion_recovery(self) -> None:
+        tracker = BoTSORTTracker(
+            class_names=("baut", "mur", "paku"),
+            high_conf_threshold=0.5,
+            low_conf_threshold=0.15,
+            iou_threshold=0.2,
+            smoothing_window=5,
+        )
+        mask = torch.ones((1, 64, 64), dtype=torch.bool)
+        frame = torch.full((3, 64, 64), 0.4)
+
+        def _det(box, score, cls_id):
+            return FrameDetections(
+                boxes_xyxy=torch.tensor([box], dtype=torch.float32),
+                scores=torch.tensor([score], dtype=torch.float32),
+                class_ids=torch.tensor([cls_id], dtype=torch.long),
+                masks=mask,
+                mask_probs=mask.float(),
+            )
+
+        # Frames 1-3: consistent high-confidence 'baut' moving right
+        t1 = tracker.update(_det([10, 10, 30, 30], 0.90, 0), 1.0, frame)
+        t2 = tracker.update(_det([13, 10, 33, 30], 0.88, 0), 1.1, frame)
+        t3 = tracker.update(_det([16, 10, 36, 30], 0.92, 0), 1.2, frame)
+        self.assertEqual(t1[0].track_id, t2[0].track_id)
+        self.assertEqual(t2[0].track_id, t3[0].track_id)
+        self.assertEqual(t3[0].label, "baut")
+
+        # Frame 4: low-confidence occluded detection with a 1-frame label flicker ('mur')
+        # Stage-2 association recovers the track AND temporal smoothing keeps 'baut'!
+        t4 = tracker.update(_det([19, 10, 39, 30], 0.30, 1), 1.3, frame)
+        self.assertEqual(len(t4), 1)
+        self.assertEqual(t4[0].track_id, t1[0].track_id)
+        self.assertEqual(t4[0].label, "baut")
 
     def test_checkpoint_save_and_load_roundtrip(self) -> None:
         model = EMOv2InstanceSegmenter(

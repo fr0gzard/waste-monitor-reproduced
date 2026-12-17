@@ -10,11 +10,13 @@ and tracking, fused with weight-change and fill-level events.
 
 ## Status
 
-Core vision-and-fusion architecture is implemented from scratch (clean-room
-**EMOv2-5M** backbone, single-stage FPN + prototype-mask instance segmentation
-head with Mask-NMS, IoU tracker, sensor-event fusion pipeline, metrics, and
-CUDA-ready COCO / YOLO-seg training loop). No real dataset, final classes,
-trained weights, or benchmark results yet.
+Core vision-and-fusion architecture is implemented from scratch (~5.47M params):
+clean-room **EMOv2-5M** backbone (Spanning Expanded-Window Attention),
+bidirectional **PANet (`C3k2`)** neck, YOLO26-style **dual one-to-one NMS-free**
+prototype-mask instance segmentation head, **BoT-SORT-style Kalman tracker with
+Temporal Smoothing**, sensor-event fusion pipeline, metrics, and CUDA-ready
+COCO / YOLO-seg training loop. No real dataset, final classes, trained weights,
+or benchmark results yet.
 
 I no longer have access to the physical bin, so this follow-up is offline or
 bench work. Sensor events will be recorded or clearly labelled as simulated.

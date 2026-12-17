@@ -21,19 +21,23 @@ from .metrics import (
     measure_latency,
 )
 from .models import (
+    C3k2Block,
     EMOv2Backbone,
     EMOv2Classifier,
     EMOv2Config,
     EMOv2InstanceSegmenter,
     FrameDetections,
+    PANetNeck,
     SegmentationOutput,
     emov2_5m_config,
     mask_nms,
 )
 from .pipeline import FrameResult, WasteMonitorPipeline
-from .tracking import IoUTracker, TrackedDetection
+from .tracking import BoTSORTTracker, IoUTracker, KalmanBoxFilter, TrackedDetection
 
 __all__ = [
+    "BoTSORTTracker",
+    "C3k2Block",
     "COCOInstanceDataset",
     "ClassMetrics",
     "DetectionMetrics",
@@ -50,8 +54,10 @@ __all__ = [
     "InstanceSegmentationLoss",
     "InstanceTarget",
     "IoUTracker",
+    "KalmanBoxFilter",
     "LatencyReport",
     "LossBreakdown",
+    "PANetNeck",
     "SegmentationOutput",
     "SensorReading",
     "TrackedDetection",

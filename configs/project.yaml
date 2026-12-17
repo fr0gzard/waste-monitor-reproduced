@@ -6,10 +6,12 @@ dataset:
 
 model:
   backbone: EMOv2-5M
-  segmentation_head: fpn_proto_single_stage
+  neck: panet_c3k2
+  segmentation_head: dual_o2o_nms_free_proto
   fpn_channels: 128
   num_protos: 32
-  input_size_px: 416
+  input_size_px: 416 # also supports 640
+  tracker: botsort_temporal_smoothing
   baseline: null
 
 sensors:
