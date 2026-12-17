@@ -1,0 +1,503 @@
+"""Real-data dataset contracts, session-split validation, augmentations, and loaders.
+
+Supports:
+- ``COCOInstanceDataset``: standard COCO polygon JSON (e.g. TACO, Roboflow, CVAT)
+  with optional category remapping into coarse smart-bin classes.
+- ``YOLOInstanceDataset``: standard YOLO-seg polygon ``.txt`` annotations.
+- ``InstanceAugmenter``: mask- and box-consistent geometric + photometric
+  augmentations (flips, rotation, scale/shift, brightness/contrast).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Callable, Iterable, Mapping, Sequence
+
+import cv2
+import numpy as np
+from PIL import Image
+import torch
+from torch.utils.data import Dataset
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+)
+
+
+@dataclass
+class InstanceTarget:
+    """Ground-truth instance annotations for a single image."""
+
+    boxes_xyxy: torch.Tensor  # [M, 4] float32 in pixel coordinates
+    labels: torch.Tensor  # [M] int64 class IDs in [0, num_classes)
+    masks: torch.Tensor  # [M, H, W] float32 binary masks in {0.0, 1.0}
+    session_id: str
+    image_id: str
+
+
+@dataclass
+class InstanceSample:
+    """One (image, target) training/evaluation example."""
+
+    image: torch.Tensor  # [3, H, W] float32 in [0, 1]
+    target: InstanceTarget
+
+
+def collate_instance_batch(
+    batch: Sequence[InstanceSample],
+) -> tuple[torch.Tensor, list[InstanceTarget]]:
+    """Collate variable-instance samples into a batched image tensor + target list."""
+    images = torch.stack([sample.image for sample in batch], dim=0)
+    targets = [sample.target for sample in batch]
+    return images, targets
+
+
+def validate_session_split(
+    train_sessions: Iterable[str],
+    val_sessions: Iterable[str],
+    test_sessions: Iterable[str] = (),
+) -> None:
+    """Enforce session/object-instance disjointness across splits.
+
+    Raises ValueError if any recording session appears in more than one split,
+    preventing leaky random frame-level splits.
+    """
+    train_set = set(train_sessions)
+    val_set = set(val_sessions)
+    test_set = set(test_sessions)
+
+    tv = train_set & val_set
+    tt = train_set & test_set
+    vt = val_set & test_set
+    if tv or tt or vt:
+        overlaps = {
+            "train_val": sorted(tv),
+            "train_test": sorted(tt),
+            "val_test": sorted(vt),
+        }
+        raise ValueError(f"Leaky split detected — overlapping sessions: {overlaps}")
+
+
+class InstanceAugmenter:
+    """Mask- and box-consistent augmentations for instance segmentation training.
+
+    Applies random horizontal/vertical flips, random in-plane rotation and scale
+    (helping rotated / overlapping waste generalize), and mild brightness/contrast
+    jitter, then recomputes tight bounding boxes directly from the transformed
+    binary masks so boxes and masks never drift out of alignment.
+    """
+
+    def __init__(
+        self,
+        *,
+        hflip_prob: float = 0.5,
+        vflip_prob: float = 0.0,
+        max_rotate_deg: float = 25.0,
+        scale_range: tuple[float, float] = (0.85, 1.15),
+        brightness_jitter: float = 0.12,
+        contrast_jitter: float = 0.12,
+        min_mask_pixels: int = 16,
+        seed: int | None = None,
+    ) -> None:
+        self.hflip_prob = hflip_prob
+        self.vflip_prob = vflip_prob
+        self.max_rotate_deg = max_rotate_deg
+        self.scale_range = scale_range
+        self.brightness_jitter = brightness_jitter
+        self.contrast_jitter = contrast_jitter
+        self.min_mask_pixels = min_mask_pixels
+        self._rng = np.random.default_rng(seed)
+
+    def __call__(self, sample: InstanceSample) -> InstanceSample:
+        img = (
+            sample.image.numpy().transpose(1, 2, 0).copy()
+        )  # [H, W, 3] float32 in [0, 1]
+        H, W = img.shape[:2]
+        tgt = sample.target
+        masks_np = tgt.masks.numpy().copy()  # [M, H, W]
+        labels_np = tgt.labels.numpy().copy()
+
+        if self._rng.random() < self.hflip_prob:
+            img = img[:, ::-1, :].copy()
+            if masks_np.shape[0] > 0:
+                masks_np = masks_np[:, :, ::-1].copy()
+
+        if self._rng.random() < self.vflip_prob:
+            img = img[::-1, :, :].copy()
+            if masks_np.shape[0] > 0:
+                masks_np = masks_np[:, ::-1, :].copy()
+
+        angle = (
+            float(self._rng.uniform(-self.max_rotate_deg, self.max_rotate_deg))
+            if self.max_rotate_deg > 0
+            else 0.0
+        )
+        scale = float(self._rng.uniform(self.scale_range[0], self.scale_range[1]))
+        if abs(angle) > 1e-3 or abs(scale - 1.0) > 1e-3:
+            M = cv2.getRotationMatrix2D((W / 2.0, H / 2.0), angle, scale)
+            img = cv2.warpAffine(
+                img,
+                M,
+                (W, H),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REFLECT_101,
+            )
+            if masks_np.shape[0] > 0:
+                warped = []
+                for m in masks_np:
+                    warped.append(
+                        cv2.warpAffine(
+                            m, M, (W, H), flags=cv2.INTER_NEAREST, borderValue=0.0
+                        )
+                    )
+                masks_np = np.stack(warped, axis=0)
+
+        if self.contrast_jitter > 0 or self.brightness_jitter > 0:
+            contrast = 1.0 + float(
+                self._rng.uniform(-self.contrast_jitter, self.contrast_jitter)
+            )
+            brightness = float(
+                self._rng.uniform(-self.brightness_jitter, self.brightness_jitter)
+            )
+            mean_val = float(img.mean())
+            img = np.clip((img - mean_val) * contrast + mean_val + brightness, 0.0, 1.0)
+
+        kept_boxes: list[list[float]] = []
+        kept_labels: list[int] = []
+        kept_masks: list[np.ndarray] = []
+        for m, lbl in zip(masks_np, labels_np):
+            ys, xs = np.nonzero(m > 0.5)
+            if ys.size < self.min_mask_pixels:
+                continue
+            kept_boxes.append(
+                [
+                    float(xs.min()),
+                    float(ys.min()),
+                    float(xs.max() + 1),
+                    float(ys.max() + 1),
+                ]
+            )
+            kept_labels.append(int(lbl))
+            kept_masks.append((m > 0.5).astype(np.float32))
+
+        if kept_boxes:
+            boxes_t = torch.tensor(kept_boxes, dtype=torch.float32)
+            labels_t = torch.tensor(kept_labels, dtype=torch.long)
+            masks_t = torch.from_numpy(np.stack(kept_masks, axis=0))
+        else:
+            boxes_t = torch.zeros((0, 4), dtype=torch.float32)
+            labels_t = torch.zeros((0,), dtype=torch.long)
+            masks_t = torch.zeros((0, H, W), dtype=torch.float32)
+
+        return InstanceSample(
+            image=torch.from_numpy(img.transpose(2, 0, 1)).contiguous().float(),
+            target=InstanceTarget(
+                boxes_xyxy=boxes_t,
+                labels=labels_t,
+                masks=masks_t,
+                session_id=tgt.session_id,
+                image_id=tgt.image_id,
+            ),
+        )
+
+
+def _letterbox_image(
+    pil_img: Image.Image, target_size: int
+) -> tuple[np.ndarray, float, int, int]:
+    """Aspect-preserving resize + padding to ``target_size x target_size``."""
+    orig_w, orig_h = pil_img.size
+    scale = target_size / float(max(orig_w, orig_h))
+    nw = max(1, int(round(orig_w * scale)))
+    nh = max(1, int(round(orig_h * scale)))
+    pad_x = (target_size - nw) // 2
+    pad_y = (target_size - nh) // 2
+
+    resized = pil_img.resize((nw, nh), Image.BILINEAR)
+    canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
+    canvas.paste(resized, (pad_x, pad_y))
+    img_np = np.asarray(canvas, dtype=np.float32) / 255.0
+    return img_np, scale, pad_x, pad_y
+
+
+class COCOInstanceDataset(Dataset[InstanceSample]):
+    """COCO-format polygon instance-segmentation dataset (TACO, Roboflow, CVAT).
+
+    Expects a standard COCO JSON file with ``images``, ``annotations`` (polygon
+    ``segmentation``), and ``categories``.
+
+    Args:
+        images_dir: Directory containing the referenced image files.
+        annotations_json: Path to the COCO annotations JSON file.
+        image_size: Square input resolution (default ``416``).
+        letterbox: Preserve aspect ratio with padding (recommended) vs. stretch.
+        category_map: Optional mapping from raw COCO category name (or
+            supercategory) to a target class name (e.g. grouping TACO's 60
+            labels into a small set of bin classes). Categories not in
+            ``category_map`` are skipped when the map is provided.
+        transform: Optional callable applied to each ``InstanceSample``.
+    """
+
+    def __init__(
+        self,
+        images_dir: str | Path,
+        annotations_json: str | Path,
+        *,
+        image_size: int = 416,
+        letterbox: bool = True,
+        category_map: Mapping[str, str] | None = None,
+        transform: Callable[[InstanceSample], InstanceSample] | None = None,
+    ) -> None:
+        self.images_dir = Path(images_dir)
+        self.image_size = image_size
+        self.letterbox = letterbox
+        self.transform = transform
+
+        with Path(annotations_json).open("r", encoding="utf-8") as f:
+            coco = json.load(f)
+
+        categories = sorted(coco["categories"], key=lambda c: c["id"])
+        if category_map is not None:
+            target_names = sorted(set(category_map.values()))
+            self.class_names = tuple(target_names)
+            name_to_idx = {name: i for i, name in enumerate(self.class_names)}
+            self._cat_to_idx: dict[int, int] = {}
+            for cat in categories:
+                mapped = category_map.get(cat["name"]) or category_map.get(
+                    cat.get("supercategory", "")
+                )
+                if mapped is not None:
+                    self._cat_to_idx[cat["id"]] = name_to_idx[mapped]
+        else:
+            self.class_names = tuple(c["name"] for c in categories)
+            self._cat_to_idx = {c["id"]: i for i, c in enumerate(categories)}
+
+        self._images = list(coco["images"])
+        self._anns_by_img: dict[int, list[dict]] = {
+            img["id"]: [] for img in self._images
+        }
+        for ann in coco["annotations"]:
+            if ann.get("iscrowd", 0):
+                continue
+            if (
+                ann["image_id"] in self._anns_by_img
+                and ann["category_id"] in self._cat_to_idx
+            ):
+                self._anns_by_img[ann["image_id"]].append(ann)
+
+    def __len__(self) -> int:
+        return len(self._images)
+
+    def session_ids(self) -> list[str]:
+        return [
+            str(
+                img.get(
+                    "session_id",
+                    Path(img["file_name"]).parent.name or Path(img["file_name"]).stem,
+                )
+            )
+            for img in self._images
+        ]
+
+    def __getitem__(self, idx: int) -> InstanceSample:
+        meta = self._images[idx]
+        img_path = self.images_dir / meta["file_name"]
+        pil_img = Image.open(img_path).convert("RGB")
+        orig_w, orig_h = pil_img.size
+        S = self.image_size
+
+        if self.letterbox:
+            img_np, scale, pad_x, pad_y = _letterbox_image(pil_img, S)
+            sx = sy = scale
+        else:
+            img_np = (
+                np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.float32)
+                / 255.0
+            )
+            sx = S / float(orig_w)
+            sy = S / float(orig_h)
+            pad_x = pad_y = 0
+
+        boxes: list[list[float]] = []
+        labels: list[int] = []
+        masks: list[np.ndarray] = []
+
+        for ann in self._anns_by_img[meta["id"]]:
+            seg = ann.get("segmentation")
+            if not isinstance(seg, list) or not seg:
+                continue
+            mask = np.zeros((S, S), dtype=np.uint8)
+            for poly in seg:
+                if len(poly) < 6:
+                    continue
+                pts = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+                pts[:, 0] = pts[:, 0] * sx + pad_x
+                pts[:, 1] = pts[:, 1] * sy + pad_y
+                cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 1)
+            ys_m, xs_m = np.nonzero(mask)
+            if ys_m.size == 0:
+                continue
+            boxes.append(
+                [
+                    float(xs_m.min()),
+                    float(ys_m.min()),
+                    float(xs_m.max() + 1),
+                    float(ys_m.max() + 1),
+                ]
+            )
+            labels.append(self._cat_to_idx[ann["category_id"]])
+            masks.append(mask.astype(np.float32))
+
+        if boxes:
+            boxes_t = torch.tensor(boxes, dtype=torch.float32)
+            labels_t = torch.tensor(labels, dtype=torch.long)
+            masks_t = torch.from_numpy(np.stack(masks, axis=0))
+        else:
+            boxes_t = torch.zeros((0, 4), dtype=torch.float32)
+            labels_t = torch.zeros((0,), dtype=torch.long)
+            masks_t = torch.zeros((0, S, S), dtype=torch.float32)
+
+        session_id = str(
+            meta.get(
+                "session_id",
+                Path(meta["file_name"]).parent.name or Path(meta["file_name"]).stem,
+            )
+        )
+        sample = InstanceSample(
+            image=torch.from_numpy(img_np.transpose(2, 0, 1)).contiguous(),
+            target=InstanceTarget(
+                boxes_xyxy=boxes_t,
+                labels=labels_t,
+                masks=masks_t,
+                session_id=session_id,
+                image_id=str(meta["id"]),
+            ),
+        )
+        return self.transform(sample) if self.transform is not None else sample
+
+
+class YOLOInstanceDataset(Dataset[InstanceSample]):
+    """YOLO-seg polygon instance-segmentation dataset.
+
+    Each image ``<name>.jpg`` pairs with ``<name>.txt`` where every non-empty
+    line has normalized polygon coordinates::
+
+        <class_id> x1 y1 x2 y2 x3 y3 ...
+
+    Session IDs are inferred from each image's parent subdirectory name (relative
+    to ``images_dir``) when present, or the filename stem prefix before ``_``.
+    """
+
+    def __init__(
+        self,
+        images_dir: str | Path,
+        labels_dir: str | Path,
+        class_names: Sequence[str],
+        *,
+        image_size: int = 416,
+        letterbox: bool = True,
+        transform: Callable[[InstanceSample], InstanceSample] | None = None,
+    ) -> None:
+        self.images_dir = Path(images_dir)
+        self.labels_dir = Path(labels_dir)
+        self.class_names = tuple(class_names)
+        self.image_size = image_size
+        self.letterbox = letterbox
+        self.transform = transform
+
+        self._image_paths = sorted(
+            p
+            for p in self.images_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if not self._image_paths:
+            raise FileNotFoundError(f"No images found under {self.images_dir}")
+
+    def __len__(self) -> int:
+        return len(self._image_paths)
+
+    def _session_for_path(self, img_path: Path) -> str:
+        rel = img_path.relative_to(self.images_dir)
+        if len(rel.parts) > 1:
+            return rel.parts[0]
+        return img_path.stem.split("_")[0]
+
+    def session_ids(self) -> list[str]:
+        return [self._session_for_path(p) for p in self._image_paths]
+
+    def __getitem__(self, idx: int) -> InstanceSample:
+        img_path = self._image_paths[idx]
+        rel = img_path.relative_to(self.images_dir)
+        label_path = (self.labels_dir / rel).with_suffix(".txt")
+
+        pil_img = Image.open(img_path).convert("RGB")
+        orig_w, orig_h = pil_img.size
+        S = self.image_size
+
+        if self.letterbox:
+            img_np, scale, pad_x, pad_y = _letterbox_image(pil_img, S)
+            eff_w = orig_w * scale
+            eff_h = orig_h * scale
+        else:
+            img_np = (
+                np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.float32)
+                / 255.0
+            )
+            eff_w = float(S)
+            eff_h = float(S)
+            pad_x = pad_y = 0
+
+        boxes: list[list[float]] = []
+        labels: list[int] = []
+        masks: list[np.ndarray] = []
+
+        if label_path.exists():
+            for raw_line in label_path.read_text(encoding="utf-8").splitlines():
+                parts = raw_line.strip().split()
+                if len(parts) < 7 or (len(parts) - 1) % 2 != 0:
+                    continue
+                cls_id = int(float(parts[0]))
+                if not 0 <= cls_id < len(self.class_names):
+                    continue
+                coords = np.asarray([float(v) for v in parts[1:]], dtype=np.float32)
+                pts = coords.reshape(-1, 2)
+                pts[:, 0] = pts[:, 0] * eff_w + pad_x
+                pts[:, 1] = pts[:, 1] * eff_h + pad_y
+
+                mask = np.zeros((S, S), dtype=np.uint8)
+                cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 1)
+                ys_m, xs_m = np.nonzero(mask)
+                if ys_m.size == 0:
+                    continue
+                boxes.append(
+                    [
+                        float(xs_m.min()),
+                        float(ys_m.min()),
+                        float(xs_m.max() + 1),
+                        float(ys_m.max() + 1),
+                    ]
+                )
+                labels.append(cls_id)
+                masks.append(mask.astype(np.float32))
+
+        if boxes:
+            boxes_t = torch.tensor(boxes, dtype=torch.float32)
+            labels_t = torch.tensor(labels, dtype=torch.long)
+            masks_t = torch.from_numpy(np.stack(masks, axis=0))
+        else:
+            boxes_t = torch.zeros((0, 4), dtype=torch.float32)
+            labels_t = torch.zeros((0,), dtype=torch.long)
+            masks_t = torch.zeros((0, S, S), dtype=torch.float32)
+
+        sample = InstanceSample(
+            image=torch.from_numpy(img_np.transpose(2, 0, 1)).contiguous(),
+            target=InstanceTarget(
+                boxes_xyxy=boxes_t,
+                labels=labels_t,
+                masks=masks_t,
+                session_id=self._session_for_path(img_path),
+                image_id=rel.as_posix(),
+            ),
+        )
+        return self.transform(sample) if self.transform is not None else sample

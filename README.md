@@ -10,7 +10,11 @@ and tracking, fused with weight-change and fill-level events.
 
 ## Status
 
-Scaffold only. No dataset, classes, trained model, or results yet.
+Core vision-and-fusion architecture is implemented from scratch (clean-room
+**EMOv2-5M** backbone, single-stage FPN + prototype-mask instance segmentation
+head with Mask-NMS, IoU tracker, sensor-event fusion pipeline, metrics, and
+CUDA-ready COCO / YOLO-seg training loop). No real dataset, final classes,
+trained weights, or benchmark results yet.
 
 I no longer have access to the physical bin, so this follow-up is offline or
 bench work. Sensor events will be recorded or clearly labelled as simulated.
@@ -49,16 +53,33 @@ one object from being counted in every frame.
 
 See [the project brief](docs/project-brief.md).
 
-## Tests
+## Tests & training
 
 ```bash
+# Unit tests
 PYTHONPATH=src python3 -m unittest discover -s tests
+
+# Train on a COCO polygon dataset (e.g. TACO / Roboflow COCO-seg)
+PYTHONPATH=src python3 -m waste_monitor.train \
+  --format coco \
+  --train-images data/train/images --train-ann data/train/annotations.json \
+  --val-images data/val/images --val-ann data/val/annotations.json \
+  --image-size 416 --epochs 50 --batch-size 8
+
+# Train on a YOLO-seg polygon dataset
+PYTHONPATH=src python3 -m waste_monitor.train \
+  --format yolo \
+  --train-images data/train/images --train-labels data/train/labels \
+  --val-images data/val/images --val-labels data/val/labels \
+  --classes bottle,can,cup,box \
+  --image-size 416 --epochs 50 --batch-size 8
 ```
 
 ## Credit and licence
 
-EMOv2 is prior published work and will be credited in the implementation.
-Checked 16 December 2026: the authors' repository
-(github.com/zhangzjn/EMOv2) has no licence file, so its code is not copied
-into this repository. The backbone will be reimplemented from the paper.
-This repository does not yet contain EMOv2 code and has no licence chosen.
+EMOv2 is prior published work (Zhang et al., *EMOv2: Pushing 5M Vision Model
+Frontier*, arXiv:2412.06674v1) and is credited in
+`src/waste_monitor/models/emov2.py`. Checked 16 December 2026: the authors'
+repository (github.com/zhangzjn/EMOv2) has no licence file, so its code is not
+copied into this repository; the backbone is reimplemented from scratch from
+the paper. This repository has no licence chosen yet.

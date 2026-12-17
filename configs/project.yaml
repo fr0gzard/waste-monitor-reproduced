@@ -5,7 +5,10 @@ dataset:
   split_by: session_or_object_instance
 
 model:
-  backbone: null # EMOv2-2M or EMOv2-5M
+  backbone: EMOv2-5M
+  segmentation_head: fpn_proto_single_stage
+  fpn_channels: 128
+  num_protos: 32
   input_size_px: 416
   baseline: null
 

@@ -1,0 +1,307 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from PIL import Image
+import torch
+
+from dummy_data import DummyInstanceDataset, TEST_CLASSES
+from waste_monitor import (
+    COCOInstanceDataset,
+    EMOv2Config,
+    EMOv2InstanceSegmenter,
+    EventFuser,
+    FrameDetections,
+    InstanceAugmenter,
+    InstanceSegmentationLoss,
+    IoUTracker,
+    SensorReading,
+    WasteEvent,
+    WasteMonitorPipeline,
+    YOLOInstanceDataset,
+    collate_instance_batch,
+    evaluate_event_accuracy,
+    evaluate_predictions,
+    mask_nms,
+    validate_session_split,
+)
+from waste_monitor.train import TrainConfig, load_checkpoint, save_checkpoint
+
+
+def _tiny_emov2_config() -> EMOv2Config:
+    """Fast scaled-down EMOv2 config for rapid CPU unit tests."""
+    return EMOv2Config(
+        name="EMOv2-TestTiny",
+        stem_dim=16,
+        depths=(1, 1, 2, 1),
+        embed_dims=(16, 24, 32, 48),
+        exp_ratios=(2.0, 2.0, 2.0, 2.0),
+        dim_heads=(8, 8, 16, 16),
+        dw_kernel_sizes=(3, 3, 3, 3),
+        attn_stages=(False, False, True, True),
+        window_size=4,
+    )
+
+
+class TrainingAndPipelineTests(unittest.TestCase):
+    def test_validate_session_split_rejects_overlap(self) -> None:
+        validate_session_split(["s1", "s2"], ["s3"], ["s4"])
+        with self.assertRaises(ValueError):
+            validate_session_split(["s1", "s2"], ["s2", "s3"])
+
+    def test_mask_nms_keeps_crossed_objects_and_drops_duplicate(self) -> None:
+        # Mask 0: diagonal '\', Mask 1: near-duplicate of '\', Mask 2: opposite diagonal '/'
+        m0 = torch.zeros((32, 32), dtype=torch.bool)
+        m1 = torch.zeros((32, 32), dtype=torch.bool)
+        m2 = torch.zeros((32, 32), dtype=torch.bool)
+        for i in range(4, 28):
+            m0[i, max(0, i - 1) : min(32, i + 2)] = True
+            m1[i, max(0, i - 1) : min(32, i + 2)] = True
+            m2[i, max(0, 31 - i - 1) : min(32, 31 - i + 2)] = True
+        m1[4, 4] = False
+
+        masks = torch.stack([m0, m1, m2], dim=0)
+        scores = torch.tensor([0.9, 0.7, 0.8])
+        class_ids = torch.tensor([0, 0, 0])
+
+        keep = mask_nms(masks, scores, class_ids, iou_threshold=0.5)
+        self.assertEqual(keep.tolist(), [0, 2])
+
+    def test_instance_augmenter_keeps_boxes_aligned_with_masks(self) -> None:
+        ds = DummyInstanceDataset(num_samples=2, image_size=128, seed=5)
+        aug = InstanceAugmenter(
+            hflip_prob=1.0, max_rotate_deg=20.0, scale_range=(0.9, 1.1), seed=42
+        )
+        out = aug(ds[0])
+        self.assertEqual(tuple(out.image.shape), (3, 128, 128))
+        self.assertGreaterEqual(float(out.image.min()), 0.0)
+        self.assertLessEqual(float(out.image.max()), 1.0)
+        for box, mask in zip(out.target.boxes_xyxy, out.target.masks):
+            ys, xs = torch.nonzero(mask > 0.5, as_tuple=True)
+            self.assertAlmostEqual(float(box[0]), float(xs.min()))
+            self.assertAlmostEqual(float(box[1]), float(ys.min()))
+            self.assertAlmostEqual(float(box[2]), float(xs.max() + 1))
+            self.assertAlmostEqual(float(box[3]), float(ys.max() + 1))
+
+    def test_yolo_and_coco_loaders_parse_polygons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            img_dir = root / "images" / "session_a"
+            lbl_dir = root / "labels" / "session_a"
+            img_dir.mkdir(parents=True)
+            lbl_dir.mkdir(parents=True)
+
+            img_path = img_dir / "frame01.png"
+            Image.new("RGB", (200, 100), (120, 120, 120)).save(img_path)
+            # Normalized square polygon covering center half of image
+            (lbl_dir / "frame01.txt").write_text(
+                "0 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75\n", encoding="utf-8"
+            )
+
+            yolo_ds = YOLOInstanceDataset(
+                root / "images", root / "labels", class_names=("bottle",), image_size=128
+            )
+            self.assertEqual(yolo_ds.session_ids(), ["session_a"])
+            sample = yolo_ds[0]
+            self.assertEqual(tuple(sample.image.shape), (3, 128, 128))
+            self.assertEqual(sample.target.boxes_xyxy.shape, (1, 4))
+            self.assertGreater(float(sample.target.masks.sum()), 100.0)
+
+            # Equivalent COCO polygon JSON with category_map remapping
+            coco_json = root / "ann.json"
+            coco_payload = {
+                "images": [
+                    {
+                        "id": 1,
+                        "file_name": "session_a/frame01.png",
+                        "width": 200,
+                        "height": 100,
+                        "session_id": "session_a",
+                    }
+                ],
+                "categories": [
+                    {"id": 10, "name": "Clear plastic bottle", "supercategory": "Bottle"}
+                ],
+                "annotations": [
+                    {
+                        "id": 1,
+                        "image_id": 1,
+                        "category_id": 10,
+                        "iscrowd": 0,
+                        "segmentation": [[50, 25, 150, 25, 150, 75, 50, 75]],
+                    }
+                ],
+            }
+            coco_json.write_text(json.dumps(coco_payload), encoding="utf-8")
+            coco_ds = COCOInstanceDataset(
+                root / "images",
+                coco_json,
+                image_size=128,
+                category_map={"Clear plastic bottle": "bottle"},
+            )
+            self.assertEqual(coco_ds.class_names, ("bottle",))
+            coco_sample = coco_ds[0]
+            self.assertEqual(coco_sample.target.boxes_xyxy.shape, (1, 4))
+            self.assertGreater(float(coco_sample.target.masks.sum()), 100.0)
+
+    def test_training_step_decreases_loss_on_dummy_batch(self) -> None:
+        torch.manual_seed(0)
+        ds = DummyInstanceDataset(num_samples=2, image_size=128, seed=7)
+        images, targets = collate_instance_batch([ds[0], ds[1]])
+
+        model = EMOv2InstanceSegmenter(
+            num_classes=len(TEST_CLASSES),
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+            class_names=TEST_CLASSES,
+        )
+        criterion = InstanceSegmentationLoss()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3)
+
+        losses: list[float] = []
+        for _ in range(6):
+            optimizer.zero_grad(set_to_none=True)
+            out = model(images)
+            breakdown = criterion(out, targets)
+            self.assertTrue(torch.isfinite(breakdown.total))
+            self.assertGreater(breakdown.num_positives, 0)
+            breakdown.total.backward()
+            optimizer.step()
+            losses.append(float(breakdown.total.item()))
+
+        self.assertLess(losses[-1], losses[0])
+
+    def test_checkpoint_save_and_load_roundtrip(self) -> None:
+        model = EMOv2InstanceSegmenter(
+            num_classes=4,
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+            class_names=TEST_CLASSES,
+        )
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        cfg = TrainConfig(epochs=1, batch_size=2, input_size_px=128, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = save_checkpoint(Path(tmpdir) / "test.pt", model, optimizer, 1, cfg)
+            reloaded = EMOv2InstanceSegmenter(
+                num_classes=4,
+                backbone_config=_tiny_emov2_config(),
+                fpn_channels=32,
+                num_protos=8,
+                class_names=TEST_CLASSES,
+            )
+            payload = load_checkpoint(ckpt, reloaded)
+            self.assertEqual(payload["epoch"], 1)
+            for p1, p2 in zip(model.parameters(), reloaded.parameters()):
+                self.assertTrue(torch.equal(p1, p2))
+
+    def test_tracker_maintains_id_and_prunes_stale_tracks(self) -> None:
+        tracker = IoUTracker(
+            class_names=TEST_CLASSES, iou_threshold=0.3, max_missed_frames=1
+        )
+        mask = torch.ones((1, 64, 64), dtype=torch.bool)
+        det1 = FrameDetections(
+            boxes_xyxy=torch.tensor([[10.0, 10.0, 40.0, 40.0]]),
+            scores=torch.tensor([0.9]),
+            class_ids=torch.tensor([0]),
+            masks=mask,
+            mask_probs=mask.float(),
+        )
+        det2 = FrameDetections(
+            boxes_xyxy=torch.tensor([[12.0, 11.0, 42.0, 41.0]]),
+            scores=torch.tensor([0.85]),
+            class_ids=torch.tensor([0]),
+            masks=mask,
+            mask_probs=mask.float(),
+        )
+        empty = FrameDetections(
+            boxes_xyxy=torch.zeros((0, 4)),
+            scores=torch.zeros((0,)),
+            class_ids=torch.zeros((0,), dtype=torch.long),
+            masks=torch.zeros((0, 64, 64), dtype=torch.bool),
+            mask_probs=torch.zeros((0, 64, 64)),
+        )
+
+        t1 = tracker.update(det1, timestamp_s=1.0)
+        t2 = tracker.update(det2, timestamp_s=1.5)
+        self.assertEqual(t1[0].track_id, t2[0].track_id)
+        self.assertEqual(t2[0].hits, 2)
+
+        tracker.update(empty, timestamp_s=2.0)
+        tracker.update(empty, timestamp_s=2.5)
+        t3 = tracker.update(det1, timestamp_s=3.0)
+        self.assertNotEqual(t3[0].track_id, t1[0].track_id)
+
+    def test_evaluate_predictions_perfect_match_is_one(self) -> None:
+        ds = DummyInstanceDataset(num_samples=2, image_size=128, seed=11)
+        targets = [ds[0].target, ds[1].target]
+        perfect_preds = [
+            FrameDetections(
+                boxes_xyxy=t.boxes_xyxy,
+                scores=torch.ones(t.labels.shape[0]),
+                class_ids=t.labels,
+                masks=t.masks > 0.5,
+                mask_probs=t.masks,
+            )
+            for t in targets
+        ]
+        metrics = evaluate_predictions(perfect_preds, targets, TEST_CLASSES)
+        self.assertAlmostEqual(metrics.box_map50, 1.0, places=4)
+        self.assertAlmostEqual(metrics.box_map50_95, 1.0, places=4)
+        self.assertAlmostEqual(metrics.mask_map50, 1.0, places=4)
+        self.assertAlmostEqual(metrics.mask_map50_95, 1.0, places=4)
+
+    def test_pipeline_and_event_accuracy(self) -> None:
+        model = EMOv2InstanceSegmenter(
+            num_classes=len(TEST_CLASSES),
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+            class_names=TEST_CLASSES,
+        )
+        pipeline = WasteMonitorPipeline(
+            model=model,
+            tracker=IoUTracker(class_names=TEST_CLASSES),
+            fuser=EventFuser(min_weight_delta_g=5.0, max_time_gap_s=2.0),
+            device="cpu",
+            conf_threshold=0.001,
+            max_detections=3,
+        )
+        ds = DummyInstanceDataset(num_samples=1, image_size=128, seed=3)
+        img = ds[0].image
+        readings = [
+            SensorReading(
+                timestamp_s=1.2,
+                weight_delta_g=30.0,
+                fill_level_pct=18.0,
+                source="simulated",
+            )
+        ]
+        results = pipeline.run_sequence([(img, 1.0), (img, 1.5)], readings)
+        events = [ev for r in results for ev in r.events]
+        self.assertLessEqual(len(events), 1)
+        if events:
+            self.assertEqual(events[0].sensor_source, "simulated")
+
+        sample_ev = WasteEvent(
+            track_id=1,
+            label="bottle",
+            confidence=0.9,
+            timestamp_s=1.2,
+            weight_delta_g=30.0,
+            fill_level_pct=18.0,
+            sensor_source="simulated",
+        )
+        report = evaluate_event_accuracy(
+            [sample_ev], [(1.0, "bottle")], sensor_source="simulated"
+        )
+        self.assertEqual(report.f1, 1.0)
+        self.assertEqual(report.label_accuracy, 1.0)
+        self.assertEqual(report.sensor_source, "simulated")
+
+
+if __name__ == "__main__":
+    unittest.main()
