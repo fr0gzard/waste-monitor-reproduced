@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Waste Monitor — EMOv2 Instance Segmentation &amp; Sensor-Event Fusion</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>waste-monitor</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#thesis">ITS Thesis</a>
+        <a href="#demo">Live Demo</a>
+        <a href="#fuser">EventFuser Lab</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#results">Benchmarks</a>
+      </nav>
+      <a
+        class="btn btn-sm btn-ghost"
+        href="https://github.com/fr0gzard/waste-monitor-reproduced"
+        target="_blank"
+        rel="noreferrer"
+      >
+        GitHub ↗
+      </a>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="badge badge-accent">ITS Thesis Follow-Up</span>
+            <span class="badge badge-warn">Offline / Bench Build</span>
+          </div>
+          <h1>Real-Time Waste Monitoring via EMOv2 Segmentation &amp; Sensor-Event Fusion</h1>
+          <p class="lead">
+            An offline engineering follow-up to my Institut Teknologi Sepuluh Nopember (ITS)
+            undergraduate thesis on <em>real-time sensor data integration for smart waste processing</em>.
+            Rebuilds the vision pipeline from scratch in PyTorch using a 5.47M-parameter
+            <strong>EMOv2-5M + PANet (C3k2) + NMS-free</strong> instance segmenter and fuses tracked
+            detections with load-cell weight deltas and ultrasonic fill-level telemetry.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#demo">Launch Interactive Demo</a>
+            <a class="btn btn-ghost" href="#fuser">Test EventFuser Logic</a>
+          </div>
+        </div>
+
+        <aside class="hero-card" aria-label="Project specifications">
+          <div class="card-title">System Snapshot</div>
+          <dl class="spec-list">
+            <div>
+              <dt>Backbone</dt>
+              <dd>Clean-room EMOv2-5M (SEW-MHSA)</dd>
+            </div>
+            <div>
+              <dt>Neck &amp; Head</dt>
+              <dd>PANet (C3k2) + Dual O2O Prototype Masks</dd>
+            </div>
+            <div>
+              <dt>Parameters</dt>
+              <dd><code>5,473,546</code> (6-class @ 416 / 640 px)</dd>
+            </div>
+            <div>
+              <dt>Tracking</dt>
+              <dd>BoT-SORT Kalman + Temporal Smoothing</dd>
+            </div>
+            <div>
+              <dt>Sensor Fusion</dt>
+              <dd>Load-cell Δweight + Ultrasonic fill %</dd>
+            </div>
+            <div>
+              <dt>Benchmark Status</dt>
+              <dd><span class="status-pill status-pending">Awaiting real dataset training</span></dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ORIGINAL ITS THESIS & TEAM ROLE -->
+    <section id="thesis" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>1. Original ITS Smart-Bin Thesis &amp; My Role</h2>
+          <p>
+            The physical prototype is no longer accessible, so this portfolio keeps the original
+            hardware system strictly separated from the offline EMOv2 follow-up.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-kicker">My Thesis Focus</span>
+            <h3>Sensor Integration &amp; Real-Time Telemetry</h3>
+            <p class="muted">
+              <em>Rancang Bangun Sistem Integrasi Data Sensor untuk Monitoring Real-Time pada
+              Sistem Pengolahan Sampah</em> (ITS). Owned load-cell weight sensing, ultrasonic
+              fill-level measurement, telemetry ingestion, and real-time monitoring dashboard design.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-kicker">Team Vision Counterpart</span>
+            <h3>Edge CNN / EMOv2 Detection</h3>
+            <p class="muted">
+              Collaborated within the same smart waste-processing project alongside the solid-waste
+              vision module targeting overlapping engineering-lab waste on edge hardware. This repo
+              independently reimplements the EMOv2-5M + PANet + BoT-SORT vision stack from scratch
+              in pure PyTorch.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-kicker">Honest Scope</span>
+            <h3>Offline Bench Follow-Up</h3>
+            <p class="muted">
+              No claims of original-bin deployment or original-bin latency are made for this new
+              codebase. All sensor streams in this web preview are explicitly badged as
+              <code>simulated</code> until recorded bench telemetry is attached.
+            </p>
+          </article>
+        </div>
+
+        <div class="media-slots">
+          <div class="media-slot">
+            <div class="media-slot-label">Physical Bin Photo / Render Slot</div>
+            <p class="muted small">
+              Drop your thesis bin photo at <code>web/assets/thesis-bin.jpg</code> to replace this placeholder.
+            </p>
+          </div>
+          <div class="media-slot">
+            <div class="media-slot-label">Hardware &amp; Sensor Wiring Diagram Slot</div>
+            <p class="muted small">
+              Drop your load-cell + ultrasonic + MCU telemetry diagram at <code>web/assets/sensor-arch.png</code>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE SYNCHRONIZED DASHBOARD DEMO -->
+    <section id="demo" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-head-row">
+            <div>
+              <h2>2. Synchronized Vision + Sensor Monitoring Demo</h2>
+              <p>
+                Interactive replay of the offline pipeline: instance masks + BoT-SORT track IDs on
+                the left, fused in real time with load-cell weight deltas and ultrasonic fill-level
+                telemetry on the right.
+              </p>
+            </div>
+            <span class="badge badge-warn" id="demo-source-badge">SENSOR SOURCE: SIMULATED</span>
+          </div>
+        </div>
+
+        <div class="demo-layout">
+          <!-- Left: Vision Feed Canvas -->
+          <div class="panel">
+            <div class="panel-header">
+              <span>Vision Feed — EMOv2-5M + BoT-SORT Overlay</span>
+              <span class="mono" id="demo-time-readout">t = 0.00 s</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="vision-canvas" width="560" height="360" aria-label="Simulated bin chute vision overlay"></canvas>
+            </div>
+            <div class="controls-bar">
+              <button class="btn btn-primary btn-sm" id="btn-play-pause" type="button">Pause</button>
+              <button class="btn btn-ghost btn-sm" id="btn-reset" type="button">Restart</button>
+              <label class="scrubber-wrap">
+                <span class="sr-only">Timeline scrubber</span>
+                <input id="timeline-scrubber" type="range" min="0" max="12" step="0.05" value="0" />
+              </label>
+              <select id="playback-speed" aria-label="Playback speed">
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1.0×</option>
+                <option value="2">2.0×</option>
+              </select>
+            </div>
+            <p class="panel-footnote">
+              Preview uses a deterministic synthetic timeline matching <code>WasteMonitorPipeline</code>'s
+              output schema. Replace <code>web/demo-data.js</code> with exported offline video + JSON
+              once <code>best.pt</code> is trained.
+            </p>
+          </div>
+
+          <!-- Right: Live Telemetry Dashboard -->
+          <div class="panel">
+            <div class="panel-header">
+              <span>Real-Time Bin Telemetry Dashboard</span>
+              <span class="mono" id="confirmed-count-badge">0 confirmed events</span>
+            </div>
+
+            <div class="kpi-row">
+              <div class="kpi-box">
+                <span class="kpi-label">Ultrasonic Fill Level</span>
+                <div class="kpi-value" id="kpi-fill">18%</div>
+                <div class="gauge-track" aria-hidden="true">
+                  <div class="gauge-fill" id="fill-gauge-bar" style="width: 18%;"></div>
+                </div>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Latest Weight Δ</span>
+                <div class="kpi-value" id="kpi-weight">+0.0 g</div>
+                <span class="kpi-sub" id="kpi-weight-status">Idle load cell</span>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Active Track IDs</span>
+                <div class="kpi-value" id="kpi-tracks">0</div>
+                <span class="kpi-sub">BoT-SORT smoothed</span>
+              </div>
+            </div>
+
+            <div class="chart-box">
+              <div class="sub-header">
+                <span>Load-Cell Weight Delta Stream (g)</span>
+                <span class="mono small">Threshold: 5.0 g</span>
+              </div>
+              <canvas id="weight-chart" width="460" height="105" aria-label="Load-cell weight delta chart"></canvas>
+            </div>
+
+            <div class="class-counts" id="class-counts"></div>
+
+            <div class="log-box">
+              <div class="sub-header">
+                <span>Confirmed WasteEvent Log</span>
+                <span class="mono small">Deduplicated by track_id</span>
+              </div>
+              <div class="table-scroll">
+                <table class="event-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Track</th>
+                      <th>Class</th>
+                      <th>ΔWeight</th>
+                      <th>Fill</th>
+                      <th>Source</th>
+                    </tr>
+                  </thead>
+                  <tbody id="event-log-body">
+                    <tr>
+                      <td colspan="6" class="empty-cell">Waiting for confirmed drop event…</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE EVENTFUSER PLAYGROUND -->
+    <section id="fuser" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>3. Interactive <code>EventFuser</code> Playground</h2>
+          <p>
+            Exact browser mirror of <code>src/waste_monitor/events.py</code>. Adjust thresholds
+            below to see how combining tracking IDs with weight changes eliminates duplicate frame
+            counts and false camera triggers.
+          </p>
+        </div>
+
+        <div class="fuser-grid">
+          <div class="card">
+            <h3>Fusion Thresholds</h3>
+            <div class="slider-group">
+              <div class="slider-label">
+                <label for="slider-min-weight"><code>min_weight_delta_g</code></label>
+                <span class="mono" id="val-min-weight">5.0 g</span>
+              </div>
+              <input id="slider-min-weight" type="range" min="1" max="50" step="1" value="5" />
+              <p class="muted small">Minimum positive weight spike required to confirm an item entered.</p>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-label">
+                <label for="slider-max-gap"><code>max_time_gap_s</code></label>
+                <span class="mono" id="val-max-gap">2.0 s</span>
+              </div>
+              <input id="slider-max-gap" type="range" min="0.2" max="5.0" step="0.2" value="2.0" />
+              <p class="muted small">Maximum allowed clock gap between camera track timestamp and load-cell reading.</p>
+            </div>
+
+            <div class="fuser-summary" id="fuser-summary"></div>
+          </div>
+
+          <div class="card">
+            <h3>Test Scenarios (Live Evaluation)</h3>
+            <div class="scenario-list" id="fuser-scenarios"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE + INTERACTIVE NEURAL NETWORK DIAGRAM + ONNX SANDBOX SLOT -->
+    <section id="architecture" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-head-row">
+            <div>
+              <h2>4. Neural Network Architecture Blueprint</h2>
+              <p>
+                Interactive diagram of our exact 5.47M-parameter PyTorch network
+                (<code>arXiv:2412.06674v1</code> EMOv2-5M + PANet <code>C3k2</code> + dual
+                NMS-free prototype head). Click any block to inspect its tensor shape and exact
+                parameter count.
+              </p>
+            </div>
+            <div class="res-toggle" role="group" aria-label="Input resolution selector">
+              <button class="btn btn-sm btn-primary" id="btn-res-416" type="button">416 × 416 px</button>
+              <button class="btn btn-sm btn-ghost" id="btn-res-640" type="button">640 × 640 px</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card arch-card">
+          <div class="arch-scroll" id="arch-svg-host"></div>
+
+          <div class="param-bar-wrap" aria-label="Parameter distribution across network stages">
+            <div class="sub-header">
+              <span>Parameter Distribution (5,473,546 total · 6 classes)</span>
+              <span class="mono small">Click any block above for details</span>
+            </div>
+            <div class="param-bar">
+              <div class="pbar-seg pbar-backbone" style="width: 80.9%;" title="EMOv2-5M Backbone: 4,426,000 (80.9%)">Backbone 80.9%</div>
+              <div class="pbar-seg pbar-neck" style="width: 14.2%;" title="PANet C3k2 Neck: 779,904 (14.2%)">PANet 14.2%</div>
+              <div class="pbar-seg pbar-head" style="width: 4.2%;" title="Dual O2O + O2M Heads: 227,418 (4.2%)">4.2%</div>
+              <div class="pbar-seg pbar-proto" style="width: 0.7%;" title="ProtoMaskHead: 40,224 (0.7%)"></div>
+            </div>
+          </div>
+
+          <div class="arch-inspector" id="arch-inspector"></div>
+        </div>
+
+        <div class="card i2rmb-card">
+          <div class="sub-header">
+            <span>Zoom-In: Inside One <code>I2RMB</code> Block with Spanning Expanded-Window Attention (<code>SEW-MHSA</code>)</span>
+            <span class="mono small">Used 12× across Stages 3 &amp; 4</span>
+          </div>
+          <div class="arch-scroll" id="i2rmb-svg-host"></div>
+        </div>
+
+        <div class="card onnx-card">
+          <div>
+            <span class="card-kicker">Browser Inference Slot (Zero Server Cost)</span>
+            <h3>Live Image Segmentation via ONNX Runtime Web</h3>
+            <p class="muted">
+              Once <code>best.pt</code> is trained on a real waste dataset and exported to
+              <code>web/models/emov2_5m.onnx</code> (~21 MB FP32 / ~6 MB INT8), visitors will be
+              able to drop any waste photo here and run EMOv2-5M directly in WebGPU / WASM.
+            </p>
+          </div>
+          <div class="onnx-dropzone" id="onnx-dropzone">
+            <input id="image-upload" type="file" accept="image/*" hidden />
+            <button class="btn btn-ghost" id="btn-upload-preview" type="button">
+              Preview Local Image
+            </button>
+            <span class="muted small" id="onnx-status">
+              Model weights not exported yet — local image preview mode active.
+            </span>
+            <img id="uploaded-preview" class="uploaded-preview" alt="Uploaded preview" hidden />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="results" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>5. Measured Results &amp; Evaluation Rules</h2>
+          <p>
+            Strict reporting discipline: session-disjoint splits only, baseline on the same split,
+            device-tagged latency, and explicit simulated vs. recorded sensor provenance.
+          </p>
+        </div>
+
+        <div class="card">
+          <div class="table-scroll">
+            <table class="event-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Params</th>
+                  <th>Input</th>
+                  <th>Box mAP@50</th>
+                  <th>Mask mAP@50</th>
+                  <th>Measured Latency</th>
+                  <th>Event F1</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>EMOv2-5M + PANet (C3k2) + O2O</strong></td>
+                  <td class="mono">5.47M</td>
+                  <td class="mono">416 / 640 px</td>
+                  <td class="muted">Pending real dataset</td>
+                  <td class="muted">Pending real dataset</td>
+                  <td class="muted">Pending trained checkpoint</td>
+                  <td class="muted">Pending evaluation</td>
+                </tr>
+                <tr>
+                  <td>Lightweight Baseline (TBD)</td>
+                  <td class="mono">—</td>
+                  <td class="mono">Same split</td>
+                  <td class="muted">Pending baseline</td>
+                  <td class="muted">Pending baseline</td>
+                  <td class="muted">Same test device</td>
+                  <td class="muted">Pending evaluation</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>waste-monitor — Offline ITS smart-bin follow-up.</span>
+      <span class="muted small">
+        EMOv2 credited to Zhang et al. (arXiv:2412.06674v1). Reimplemented clean-room in PyTorch.
+      </span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

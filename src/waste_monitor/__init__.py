@@ -33,6 +33,7 @@ from .models import (
     mask_nms,
 )
 from .pipeline import FrameResult, WasteMonitorPipeline
+from .taco import SplitSummary, TACO_DEFAULT_CATEGORY_MAP, split_taco_coco
 from .tracking import BoTSORTTracker, IoUTracker, KalmanBoxFilter, TrackedDetection
 
 __all__ = [
@@ -60,6 +61,8 @@ __all__ = [
     "PANetNeck",
     "SegmentationOutput",
     "SensorReading",
+    "SplitSummary",
+    "TACO_DEFAULT_CATEGORY_MAP",
     "TrackedDetection",
     "TrackedObject",
     "WasteEvent",
@@ -71,5 +74,6 @@ __all__ = [
     "evaluate_predictions",
     "mask_nms",
     "measure_latency",
+    "split_taco_coco",
     "validate_session_split",
 ]

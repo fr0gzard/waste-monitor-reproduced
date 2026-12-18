@@ -49,9 +49,11 @@ one object from being counted in every frame.
 - `data/` dataset notes; raw data is not committed
 - `docs/` project brief and decisions
 - `models/` model notes; weights are not committed by default
+- `notebooks/` Google Colab / Kaggle GPU training notebook (`train_taco_colab.ipynb`)
 - `reports/` measured results only
 - `src/waste_monitor/` Python package
 - `tests/` unit tests
+- `web/` static portfolio site & interactive sensor-fusion dashboard
 
 See [the project brief](docs/project-brief.md).
 
@@ -61,12 +63,20 @@ See [the project brief](docs/project-brief.md).
 # Unit tests
 PYTHONPATH=src python3 -m unittest discover -s tests
 
+# Prepare TACO COCO batch-disjoint splits (6 bin classes)
+PYTHONPATH=src python3 -m waste_monitor.taco \
+  --annotations data/taco/annotations.json --out-dir data/taco_splits
+
 # Train on a COCO polygon dataset (e.g. TACO / Roboflow COCO-seg)
 PYTHONPATH=src python3 -m waste_monitor.train \
   --format coco \
-  --train-images data/train/images --train-ann data/train/annotations.json \
-  --val-images data/val/images --val-ann data/val/annotations.json \
-  --image-size 416 --epochs 50 --batch-size 8
+  --train-images data/taco --train-ann data/taco_splits/train.json \
+  --val-images data/taco --val-ann data/taco_splits/val.json \
+  --image-size 416 --epochs 60 --batch-size 8
+
+# Export trained checkpoint to ONNX
+PYTHONPATH=src python3 -m waste_monitor.export_onnx \
+  --checkpoint models/taco_emov2_5m/best.pt --out models/emov2_5m.onnx --image-size 416
 
 # Train on a YOLO-seg polygon dataset
 PYTHONPATH=src python3 -m waste_monitor.train \

@@ -25,8 +25,10 @@ from waste_monitor import (
     evaluate_event_accuracy,
     evaluate_predictions,
     mask_nms,
+    split_taco_coco,
     validate_session_split,
 )
+from waste_monitor.export_onnx import EMOv2OnnxExportWrapper
 from waste_monitor.train import TrainConfig, load_checkpoint, save_checkpoint
 
 
@@ -339,6 +341,76 @@ class TrainingAndPipelineTests(unittest.TestCase):
         self.assertEqual(report.f1, 1.0)
         self.assertEqual(report.label_accuracy, 1.0)
         self.assertEqual(report.sensor_source, "simulated")
+
+    def test_taco_splitter_and_onnx_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_images = []
+            raw_anns = []
+            ann_id = 1
+            for b_idx in range(1, 7):
+                batch_dir = root / f"batch_{b_idx}"
+                batch_dir.mkdir(parents=True)
+                fname = f"batch_{b_idx}/img_{b_idx}.png"
+                Image.new("RGB", (128, 128), (100, 100, 100)).save(root / fname)
+                raw_images.append(
+                    {"id": b_idx, "file_name": fname, "width": 128, "height": 128}
+                )
+                raw_anns.append(
+                    {
+                        "id": ann_id,
+                        "image_id": b_idx,
+                        "category_id": 1 if b_idx % 2 == 0 else 2,
+                        "iscrowd": 0,
+                        "segmentation": [[20, 20, 80, 20, 80, 80, 20, 80]],
+                    }
+                )
+                ann_id += 1
+
+            raw_json = root / "annotations.json"
+            raw_json.write_text(
+                json.dumps(
+                    {
+                        "images": raw_images,
+                        "annotations": raw_anns,
+                        "categories": [
+                            {"id": 1, "name": "Clear plastic bottle", "supercategory": "Bottle"},
+                            {"id": 2, "name": "Drink can", "supercategory": "Can"},
+                            {"id": 3, "name": "Unmapped cigarette", "supercategory": "Cigarette"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "splits"
+            summary = split_taco_coco(raw_json, out_dir, val_ratio=0.2, test_ratio=0.2)
+            validate_session_split(
+                summary.train_batches, summary.val_batches, summary.test_batches
+            )
+            self.assertEqual(
+                summary.train_images + summary.val_images + summary.test_images, 6
+            )
+            self.assertEqual(len(summary.classes), 6)
+
+            train_ds = COCOInstanceDataset(root, out_dir / "train.json", image_size=128)
+            self.assertEqual(len(train_ds), summary.train_images)
+            self.assertEqual(train_ds[0].target.boxes_xyxy.shape, (1, 4))
+
+        # Verify flat-tensor ONNX export wrapper shapes
+        model = EMOv2InstanceSegmenter(
+            num_classes=6,
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+        )
+        wrapper = EMOv2OnnxExportWrapper(model, nms_free=True).eval()
+        with torch.no_grad():
+            cls_l, boxes, coeffs, protos = wrapper(torch.randn(1, 3, 128, 128))
+        self.assertEqual(cls_l.ndim, 3)
+        self.assertEqual(boxes.shape[-1], 4)
+        self.assertEqual(coeffs.shape[-1], 8)
+        self.assertEqual(tuple(protos.shape), (1, 8, 32, 32))
 
 
 if __name__ == "__main__":
