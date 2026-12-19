@@ -23,7 +23,7 @@ from .data import (
 )
 from .losses import InstanceSegmentationLoss
 from .metrics import DetectionMetrics, evaluate_predictions, measure_latency
-from .models import EMOv2InstanceSegmenter, emov2_5m_config
+from .models import EMOv2InstanceSegmenter, FrameDetections, emov2_5m_config
 
 
 @dataclass
@@ -160,7 +160,19 @@ def evaluate_model(
             nms_threshold=nms_threshold,
             mask_nms_threshold=mask_nms_threshold,
         )
-        all_preds.extend(preds)
+        # Move predictions to CPU bool masks immediately and drop unused float32
+        # mask_probs so validation never accumulates GPU VRAM across batches.
+        empty_probs = torch.empty((0, 0, 0), dtype=torch.float32)
+        for p in preds:
+            all_preds.append(
+                FrameDetections(
+                    boxes_xyxy=p.boxes_xyxy.detach().cpu(),
+                    scores=p.scores.detach().cpu(),
+                    class_ids=p.class_ids.detach().cpu(),
+                    masks=p.masks.detach().cpu(),
+                    mask_probs=empty_probs,
+                )
+            )
         all_targets.extend(targets)
 
     denom = max(steps, 1)
