@@ -1,4 +1,4 @@
-"""Dual one-to-many + one-to-one instance segmentation loss (Focal + GIoU + BCE/Dice)."""
+"""Dual Task-Aligned + IoU-aware Varifocal instance segmentation loss (YOLO26/v8 style)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from .models.fpn_proto_seg import (
     SegmentationOutput,
     box_area,
+    box_iou,
     generalized_box_iou_diag,
 )
 
@@ -28,128 +29,89 @@ class LossBreakdown:
     o2o_loss: float = 0.0
 
 
-def sigmoid_focal_loss(
+def varifocal_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     *,
-    alpha: float = 0.25,
+    alpha: float = 0.75,
     gamma: float = 2.0,
 ) -> torch.Tensor:
-    """Elementwise sigmoid focal loss summed over all elements."""
+    """IoU-aware Varifocal Loss (VFL) summed over all elements.
+
+    - Negatives (``targets == 0``): down-weighted by ``alpha * p^gamma`` to
+      suppress easy background while strongly penalizing confident false positives.
+    - Positives (``targets > 0``): weighted by continuous IoU quality target
+      ``targets``, aligning classification confidence directly with box IoU.
+    """
     prob = torch.sigmoid(logits)
     bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
-    p_t = prob * targets + (1.0 - prob) * (1.0 - targets)
-    alpha_t = alpha * targets + (1.0 - alpha) * (1.0 - targets)
-    loss = alpha_t * ((1.0 - p_t).clamp(min=1e-6) ** gamma) * bce
-    return loss.sum()
+    pos_mask = targets > 0
+    weight = torch.where(
+        pos_mask,
+        targets,
+        alpha * (prob.detach().clamp(min=1e-6) ** gamma),
+    )
+    return (weight * bce).sum()
+
+
+# Keep backwards-compatible export name
+sigmoid_focal_loss = varifocal_loss
 
 
 class InstanceSegmentationLoss(nn.Module):
-    """Dual-assignment multi-task loss for EMOv2InstanceSegmenter.
+    """Dual Task-Aligned multi-task loss for EMOv2InstanceSegmenter.
 
-    Supervises both branches jointly (YOLO26-style):
-    1. **One-to-many branch**: center-sampled multi-anchor assignment at matching
-       pyramid levels for rich gradient flow.
-    2. **One-to-one branch**: strict 1-to-1 cost-minimizing assignment (each GT
-       instance matched to at most one unique grid cell by classification + GIoU
-       cost) to enable end-to-end NMS-free inference.
+    Uses Task-Aligned Assignment (``metric = p_cls^alpha * iou^beta``) +
+    IoU-aware Varifocal classification loss on both branches:
+    1. **One-to-many branch** (`topk=5`): selects the top-k highest-alignment
+       in-box grid cells per GT across all pyramid levels for dense gradients.
+    2. **One-to-one branch** (`topk=1`): strict 1-to-1 alignment matching (each
+       GT matched to at most one unique cell) for end-to-end NMS-free inference.
     """
 
     def __init__(
         self,
         *,
         cls_weight: float = 1.0,
-        box_weight: float = 2.0,
-        mask_weight: float = 2.0,
+        box_weight: float = 2.5,
+        mask_weight: float = 2.5,
         o2o_weight: float = 1.0,
-        focal_alpha: float = 0.25,
-        focal_gamma: float = 2.0,
-        center_radius: float = 1.5,
+        vfl_alpha: float = 0.75,
+        vfl_gamma: float = 2.0,
+        tal_topk: int = 5,
+        tal_alpha: float = 0.5,
+        tal_beta: float = 2.0,
     ) -> None:
         super().__init__()
         self.cls_weight = cls_weight
         self.box_weight = box_weight
         self.mask_weight = mask_weight
         self.o2o_weight = o2o_weight
-        self.focal_alpha = focal_alpha
-        self.focal_gamma = focal_gamma
-        self.center_radius = center_radius
-
-    def _assign_one_to_many(
-        self,
-        grid_centers: torch.Tensor,
-        grid_strides: torch.Tensor,
-        gt_boxes: torch.Tensor,
-    ) -> torch.Tensor:
-        """Map each grid cell [N] to a GT index or -1 (many cells per GT)."""
-        N = grid_centers.shape[0]
-        M = gt_boxes.shape[0]
-        assigned = torch.full((N,), -1, dtype=torch.long, device=grid_centers.device)
-        if M == 0:
-            return assigned
-
-        gx = grid_centers[:, 0:1]
-        gy = grid_centers[:, 1:2]
-        strides = grid_strides[:, None]
-
-        x1, y1, x2, y2 = (
-            gt_boxes[None, :, 0],
-            gt_boxes[None, :, 1],
-            gt_boxes[None, :, 2],
-            gt_boxes[None, :, 3],
-        )
-        gt_cx = 0.5 * (x1 + x2)
-        gt_cy = 0.5 * (y1 + y2)
-        gt_size = torch.maximum(x2 - x1, y2 - y1)
-
-        in_box = (gx >= x1) & (gx <= x2) & (gy >= y1) & (gy <= y2)
-        rad = self.center_radius * strides
-        in_center = (
-            (gx >= gt_cx - rad)
-            & (gx <= gt_cx + rad)
-            & (gy >= gt_cy - rad)
-            & (gy <= gt_cy + rad)
-        )
-        in_scale = (
-            ((strides == 8.0) & (gt_size < 64.0))
-            | ((strides == 16.0) & (gt_size >= 64.0) & (gt_size < 160.0))
-            | ((strides == 32.0) & (gt_size >= 160.0))
-        )
-
-        candidate = in_box & in_center & in_scale
-
-        dist_sq = (gx - gt_cx).pow(2) + (gy - gt_cy).pow(2)
-        for m in range(M):
-            if not candidate[:, m].any():
-                if in_box[:, m].any():
-                    masked_dist = dist_sq[:, m].masked_fill(~in_box[:, m], float("inf"))
-                    best = int(masked_dist.argmin().item())
-                else:
-                    best = int(dist_sq[:, m].argmin().item())
-                candidate[best, m] = True
-
-        areas = box_area(gt_boxes)[None, :].expand(N, M)
-        areas_masked = areas.masked_fill(~candidate, float("inf"))
-        min_area, min_idx = areas_masked.min(dim=1)
-        has_match = torch.isfinite(min_area)
-        assigned[has_match] = min_idx[has_match]
-        return assigned
+        self.vfl_alpha = vfl_alpha
+        self.vfl_gamma = vfl_gamma
+        self.tal_topk = tal_topk
+        self.tal_alpha = tal_alpha
+        self.tal_beta = tal_beta
 
     @torch.no_grad()
-    def _assign_one_to_one(
+    def _assign_task_aligned(
         self,
-        grid_centers: torch.Tensor,
+        grid_centers: torch.Tensor,  # [N, 2]
         pred_logits: torch.Tensor,  # [N, C]
         pred_boxes: torch.Tensor,  # [N, 4]
         gt_boxes: torch.Tensor,  # [M, 4]
         gt_labels: torch.Tensor,  # [M]
-    ) -> torch.Tensor:
-        """Strict 1-to-1 bijection matching each GT instance to one unique grid cell."""
+        *,
+        topk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Task-Aligned assignment returning (assigned_gt_idx [N], target_iou [N])."""
         N = grid_centers.shape[0]
         M = gt_boxes.shape[0]
-        assigned = torch.full((N,), -1, dtype=torch.long, device=grid_centers.device)
+        device = grid_centers.device
+        assigned = torch.full((N,), -1, dtype=torch.long, device=device)
+        target_iou = torch.zeros((N,), dtype=pred_boxes.dtype, device=device)
         if M == 0:
-            return assigned
+            return assigned, target_iou
 
         gx = grid_centers[:, 0:1]
         gy = grid_centers[:, 1:2]
@@ -160,38 +122,79 @@ class InstanceSegmentationLoss(nn.Module):
             gt_boxes[None, :, 3],
         )
         in_box = (gx >= x1) & (gx <= x2) & (gy >= y1) & (gy <= y2)  # [N, M]
-        probs = torch.sigmoid(pred_logits)  # [N, C]
 
-        # Build pairwise cost matrix [N, M] = -log(p_cls) + 2*(1 - GIoU)
-        cost = torch.full((N, M), float("inf"), device=grid_centers.device)
+        # Pairwise IoU [N, M] and predicted class probability [N, M]
+        ious = box_iou(pred_boxes, gt_boxes).clamp(min=0.0, max=1.0)  # [N, M]
+        probs = torch.sigmoid(pred_logits)[:, gt_labels]  # [N, M]
+
+        # Alignment score: high when BOTH class score and box IoU are strong
+        align = (probs.clamp(min=1e-6) ** self.tal_alpha) * (
+            ious.clamp(min=1e-6) ** self.tal_beta
+        )
+
+        # Fallback: if a tiny GT contains 0 grid centers, allow its nearest cell
+        gt_cx = 0.5 * (x1 + x2)
+        gt_cy = 0.5 * (y1 + y2)
+        dist_sq = (gx - gt_cx).pow(2) + (gy - gt_cy).pow(2)
         for m in range(M):
-            p_cls = probs[:, gt_labels[m]].clamp(min=1e-6)
-            cls_cost = -torch.log(p_cls)
-            giou = generalized_box_iou_diag(
-                pred_boxes, gt_boxes[m : m + 1].expand(N, 4)
-            )
-            box_cost = 2.0 * (1.0 - giou)
-            total_c = cls_cost + box_cost
-            if in_box[:, m].any():
-                total_c = total_c.masked_fill(~in_box[:, m], 1e4)
-            cost[:, m] = total_c
+            if not in_box[:, m].any():
+                nearest = int(dist_sq[:, m].argmin().item())
+                in_box[nearest, m] = True
 
-        # Greedy minimum-cost 1-to-1 assignment (order by lowest cost pair)
-        used_anchors = torch.zeros(N, dtype=torch.bool, device=grid_centers.device)
-        used_gts = torch.zeros(M, dtype=torch.bool, device=grid_centers.device)
-        for _ in range(min(M, N)):
-            masked = cost.clone()
-            masked[used_anchors, :] = float("inf")
-            masked[:, used_gts] = float("inf")
-            flat_idx = int(masked.argmin().item())
-            a_idx = flat_idx // M
-            g_idx = flat_idx % M
-            if not torch.isfinite(masked[a_idx, g_idx]):
-                break
-            assigned[a_idx] = g_idx
-            used_anchors[a_idx] = True
-            used_gts[g_idx] = True
-        return assigned
+        align_masked = align.masked_fill(~in_box, -1.0)
+
+        if topk == 1:
+            # Strict 1-to-1 bijection (highest alignment pairs first)
+            used_a = torch.zeros(N, dtype=torch.bool, device=device)
+            used_g = torch.zeros(M, dtype=torch.bool, device=device)
+            for _ in range(min(M, N)):
+                cur = align_masked.clone()
+                cur[used_a, :] = -1.0
+                cur[:, used_g] = -1.0
+                flat = int(cur.argmax().item())
+                a_idx = flat // M
+                g_idx = flat % M
+                if cur[a_idx, g_idx] < 0:
+                    break
+                assigned[a_idx] = g_idx
+                target_iou[a_idx] = ious[a_idx, g_idx].clamp(min=0.05)
+                used_a[a_idx] = True
+                used_g[g_idx] = True
+            return assigned, target_iou
+
+        # One-to-many: pick top-k aligned inside-box cells for each GT
+        candidate = torch.zeros((N, M), dtype=torch.bool, device=device)
+        for m in range(M):
+            valid_count = int(in_box[:, m].sum().item())
+            k = min(topk, valid_count)
+            if k <= 0:
+                continue
+            top_idx = align_masked[:, m].topk(k).indices
+            candidate[top_idx, m] = True
+
+        # Resolve any cell claimed by >1 GT by picking highest IoU (tie-break smallest area)
+        cand_iou = ious.masked_fill(~candidate, -1.0)
+        best_iou, best_gt = cand_iou.max(dim=1)
+        has_match = best_iou >= 0.0
+        assigned[has_match] = best_gt[has_match]
+
+        # Normalize per-GT alignment quality so best cell for each GT reaches
+        # max(max_iou, 0.25) while poor cells stay proportional to their IoU.
+        if has_match.any():
+            for m in range(M):
+                sel = assigned == m
+                if not sel.any():
+                    continue
+                sel_ious = ious[sel, m]
+                max_iou = float(sel_ious.max().item())
+                # Keep quality target directly proportional to actual IoU
+                target_iou[sel] = sel_ious.clamp(min=0.05, max=1.0)
+                if max_iou < 0.10:
+                    # Early-epoch bootstrap when initial boxes don't overlap yet
+                    best_local = align[sel, m].argmax()
+                    idxs = torch.nonzero(sel, as_tuple=False).flatten()
+                    target_iou[idxs[best_local]] = 0.25
+        return assigned, target_iou
 
     def _prototype_mask_loss(
         self,
@@ -255,10 +258,9 @@ class InstanceSegmentationLoss(nn.Module):
         mask_coeffs: torch.Tensor,
         prototypes: torch.Tensor,
         grid_centers: torch.Tensor,
-        grid_strides: torch.Tensor,
         image_size: tuple[int, int],
         targets: Sequence[object],
-        one_to_one: bool,
+        topk: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         B, N, C = cls_logits.shape
         H, W = image_size
@@ -271,6 +273,7 @@ class InstanceSegmentationLoss(nn.Module):
         total_box = boxes_xyxy.sum() * 0.0
         total_mask = prototypes.sum() * 0.0
         total_pos = 0
+        total_quality = 0.0
 
         for b in range(B):
             tgt = targets[b]
@@ -278,15 +281,14 @@ class InstanceSegmentationLoss(nn.Module):
             gt_labels = tgt.labels.to(device=device, dtype=torch.long)
             gt_masks = tgt.masks.to(device=device, dtype=prototypes.dtype)
 
-            if one_to_one:
-                assigned = self._assign_one_to_one(
-                    grid_centers, cls_logits[b], boxes_xyxy[b], gt_boxes, gt_labels
-                )
-            else:
-                assigned = self._assign_one_to_many(
-                    grid_centers, grid_strides, gt_boxes
-                )
-
+            assigned, quality = self._assign_task_aligned(
+                grid_centers,
+                cls_logits[b],
+                boxes_xyxy[b],
+                gt_boxes,
+                gt_labels,
+                topk=topk,
+            )
             pos_mask = assigned >= 0
             num_pos = int(pos_mask.sum().item())
             total_pos += num_pos
@@ -294,7 +296,9 @@ class InstanceSegmentationLoss(nn.Module):
             cls_target = torch.zeros((N, C), device=device, dtype=cls_logits.dtype)
             if num_pos > 0:
                 gt_idx = assigned[pos_mask]
-                cls_target[pos_mask, gt_labels[gt_idx]] = 1.0
+                pos_q = quality[pos_mask]
+                cls_target[pos_mask, gt_labels[gt_idx]] = pos_q.to(cls_logits.dtype)
+                total_quality += float(pos_q.sum().item())
 
                 giou = generalized_box_iou_diag(
                     boxes_xyxy[b][pos_mask], gt_boxes[gt_idx]
@@ -321,17 +325,18 @@ class InstanceSegmentationLoss(nn.Module):
                     gt_idx,
                 )
 
-            total_cls = total_cls + sigmoid_focal_loss(
+            total_cls = total_cls + varifocal_loss(
                 cls_logits[b],
                 cls_target,
-                alpha=self.focal_alpha,
-                gamma=self.focal_gamma,
+                alpha=self.vfl_alpha,
+                gamma=self.vfl_gamma,
             )
 
-        norm = float(max(total_pos, 1))
+        cls_norm = float(max(total_quality, 1.0))
+        box_norm = float(max(total_pos, 1))
         return (
-            total_cls / norm,
-            total_box / norm,
+            total_cls / cls_norm,
+            total_box / box_norm,
             total_mask / float(max(B, 1)),
             total_pos,
         )
@@ -341,17 +346,16 @@ class InstanceSegmentationLoss(nn.Module):
         outputs: SegmentationOutput,
         targets: Sequence[object],
     ) -> LossBreakdown:
-        """Compute dual one-to-many + one-to-one instance segmentation loss."""
+        """Compute dual Task-Aligned Varifocal + GIoU + prototype mask loss."""
         o2m_cls, o2m_box, o2m_mask, o2m_pos = self._branch_loss(
             cls_logits=outputs.cls_logits,
             boxes_xyxy=outputs.boxes_xyxy,
             mask_coeffs=outputs.mask_coeffs,
             prototypes=outputs.prototypes,
             grid_centers=outputs.grid_centers,
-            grid_strides=outputs.grid_strides,
             image_size=outputs.image_size,
             targets=targets,
-            one_to_one=False,
+            topk=self.tal_topk,
         )
         o2m_total = (
             self.cls_weight * o2m_cls
@@ -373,10 +377,9 @@ class InstanceSegmentationLoss(nn.Module):
                 mask_coeffs=outputs.o2o_mask_coeffs,
                 prototypes=outputs.prototypes,
                 grid_centers=outputs.grid_centers,
-                grid_strides=outputs.grid_strides,
                 image_size=outputs.image_size,
                 targets=targets,
-                one_to_one=True,
+                topk=1,
             )
             o2o_total = (
                 self.cls_weight * o2o_cls

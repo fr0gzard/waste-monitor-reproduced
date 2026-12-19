@@ -558,3 +558,112 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
             ),
         )
         return self.transform(sample) if self.transform is not None else sample
+
+
+class MosaicDataset(Dataset[InstanceSample]):
+    """4-tile mask-safe Mosaic augmentation wrapper for instance segmentation.
+
+    Stitches 4 random samples from ``base_dataset`` into a single ``S x S``
+    mosaic with a random split point ``(xc, yc)``, resizing each tile's image
+    and binary masks cleanly into its quadrant and recomputing tight bounding
+    boxes directly from the placed masks.
+    """
+
+    def __init__(
+        self,
+        base_dataset: Dataset[InstanceSample],
+        *,
+        mosaic_prob: float = 0.5,
+        min_mask_pixels: int = 16,
+        seed: int | None = None,
+    ) -> None:
+        if not 0.0 <= mosaic_prob <= 1.0:
+            raise ValueError("mosaic_prob must be in [0, 1]")
+        self.base_dataset = base_dataset
+        self.mosaic_prob = mosaic_prob
+        self.min_mask_pixels = min_mask_pixels
+        self._rng = np.random.default_rng(seed)
+        if hasattr(base_dataset, "class_names"):
+            self.class_names = base_dataset.class_names  # type: ignore[attr-defined]
+
+    def __len__(self) -> int:
+        return len(self.base_dataset)  # type: ignore[arg-type]
+
+    def session_ids(self) -> list[str]:
+        if hasattr(self.base_dataset, "session_ids"):
+            return self.base_dataset.session_ids()  # type: ignore[attr-defined]
+        return []
+
+    def __getitem__(self, idx: int) -> InstanceSample:
+        n = len(self)
+        if n < 4 or self.mosaic_prob <= 0.0 or self._rng.random() >= self.mosaic_prob:
+            return self.base_dataset[idx]
+
+        other_idxs = self._rng.integers(0, n, size=3).tolist()
+        samples = [self.base_dataset[i] for i in [idx, *other_idxs]]
+        S = int(samples[0].image.shape[-1])
+
+        xc = int(self._rng.integers(S // 4, (3 * S) // 4 + 1))
+        yc = int(self._rng.integers(S // 4, (3 * S) // 4 + 1))
+        quads = [
+            (0, 0, xc, yc),
+            (xc, 0, S, yc),
+            (0, yc, xc, S),
+            (xc, yc, S, S),
+        ]
+
+        canvas = np.full((S, S, 3), 114.0 / 255.0, dtype=np.float32)
+        all_boxes: list[list[float]] = []
+        all_labels: list[int] = []
+        all_masks: list[np.ndarray] = []
+
+        for sample, (qx1, qy1, qx2, qy2) in zip(samples, quads):
+            qw, qh = qx2 - qx1, qy2 - qy1
+            if qw <= 0 or qh <= 0:
+                continue
+            img_np = sample.image.numpy().transpose(1, 2, 0)
+            tile_img = cv2.resize(img_np, (qw, qh), interpolation=cv2.INTER_LINEAR)
+            canvas[qy1:qy2, qx1:qx2] = tile_img
+
+            tgt = sample.target
+            for m_t, lbl in zip(tgt.masks.numpy(), tgt.labels.tolist()):
+                m_small = cv2.resize(
+                    m_t, (qw, qh), interpolation=cv2.INTER_NEAREST
+                )
+                if (m_small > 0.5).sum() < self.min_mask_pixels:
+                    continue
+                full_m = np.zeros((S, S), dtype=np.float32)
+                full_m[qy1:qy2, qx1:qx2] = (m_small > 0.5).astype(np.float32)
+                ys, xs = np.nonzero(full_m > 0.5)
+                if ys.size < self.min_mask_pixels:
+                    continue
+                all_boxes.append(
+                    [
+                        float(xs.min()),
+                        float(ys.min()),
+                        float(xs.max() + 1),
+                        float(ys.max() + 1),
+                    ]
+                )
+                all_labels.append(int(lbl))
+                all_masks.append(full_m)
+
+        if all_boxes:
+            boxes_t = torch.tensor(all_boxes, dtype=torch.float32)
+            labels_t = torch.tensor(all_labels, dtype=torch.long)
+            masks_t = torch.from_numpy(np.stack(all_masks, axis=0))
+        else:
+            boxes_t = torch.zeros((0, 4), dtype=torch.float32)
+            labels_t = torch.zeros((0,), dtype=torch.long)
+            masks_t = torch.zeros((0, S, S), dtype=torch.float32)
+
+        return InstanceSample(
+            image=torch.from_numpy(canvas.transpose(2, 0, 1)).contiguous(),
+            target=InstanceTarget(
+                boxes_xyxy=boxes_t,
+                labels=labels_t,
+                masks=masks_t,
+                session_id=samples[0].target.session_id,
+                image_id=f"mosaic_{samples[0].target.image_id}",
+            ),
+        )

@@ -17,6 +17,7 @@ from waste_monitor import (
     InstanceAugmenter,
     InstanceSegmentationLoss,
     IoUTracker,
+    MosaicDataset,
     SensorReading,
     WasteEvent,
     WasteMonitorPipeline,
@@ -87,6 +88,19 @@ class TrainingAndPipelineTests(unittest.TestCase):
         self.assertGreaterEqual(float(out.image.min()), 0.0)
         self.assertLessEqual(float(out.image.max()), 1.0)
         for box, mask in zip(out.target.boxes_xyxy, out.target.masks):
+            ys, xs = torch.nonzero(mask > 0.5, as_tuple=True)
+            self.assertAlmostEqual(float(box[0]), float(xs.min()))
+            self.assertAlmostEqual(float(box[1]), float(ys.min()))
+            self.assertAlmostEqual(float(box[2]), float(xs.max() + 1))
+            self.assertAlmostEqual(float(box[3]), float(ys.max() + 1))
+
+    def test_mosaic_dataset_stitches_four_tiles_with_aligned_masks(self) -> None:
+        base = DummyInstanceDataset(num_samples=6, image_size=128, seed=9)
+        mosaic = MosaicDataset(base, mosaic_prob=1.0, seed=12)
+        sample = mosaic[0]
+        self.assertEqual(tuple(sample.image.shape), (3, 128, 128))
+        self.assertGreaterEqual(sample.target.boxes_xyxy.shape[0], 4)
+        for box, mask in zip(sample.target.boxes_xyxy, sample.target.masks):
             ys, xs = torch.nonzero(mask > 0.5, as_tuple=True)
             self.assertAlmostEqual(float(box[0]), float(xs.min()))
             self.assertAlmostEqual(float(box[1]), float(ys.min()))

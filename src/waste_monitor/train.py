@@ -17,6 +17,7 @@ from .data import (
     COCOInstanceDataset,
     InstanceAugmenter,
     InstanceSample,
+    MosaicDataset,
     YOLOInstanceDataset,
     collate_instance_batch,
     validate_session_split,
@@ -43,6 +44,8 @@ class TrainConfig:
     num_workers: int = 0
     checkpoint_dir: str | None = None
     eval_conf_threshold: float = 0.05
+    mosaic_prob: float = 0.5
+    close_mosaic_epochs: int = 10
     weights: str | None = None
     resume: str | None = None
 
@@ -278,15 +281,29 @@ def fit(
     model = model.to(device)
 
     use_persistent = config.num_workers > 0
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        num_workers=config.num_workers,
-        persistent_workers=use_persistent,
-        collate_fn=collate_instance_batch,
-        pin_memory=device.type == "cuda",
+    mosaic_active = (
+        config.mosaic_prob > 0.0
+        and len(train_dataset) >= 4  # type: ignore[arg-type]
+        and config.epochs > config.close_mosaic_epochs
     )
+    active_train_ds: Dataset[InstanceSample] = (
+        MosaicDataset(train_dataset, mosaic_prob=config.mosaic_prob, seed=config.seed)
+        if mosaic_active
+        else train_dataset
+    )
+
+    def _make_train_loader(ds: Dataset[InstanceSample]) -> DataLoader[InstanceSample]:
+        return DataLoader(
+            ds,
+            batch_size=config.batch_size,
+            shuffle=True,
+            num_workers=config.num_workers,
+            persistent_workers=use_persistent,
+            collate_fn=collate_instance_batch,
+            pin_memory=device.type == "cuda",
+        )
+
+    train_loader = _make_train_loader(active_train_ds)
     val_loader = DataLoader(
         val_dataset,
         batch_size=config.batch_size,
@@ -331,7 +348,23 @@ def fit(
             )
 
     history: list[EpochStats] = []
+    close_mosaic_epoch = (
+        config.epochs - config.close_mosaic_epochs + 1
+        if mosaic_active and config.close_mosaic_epochs > 0
+        else config.epochs + 1
+    )
+    mosaic_closed = False
+
     for epoch in range(start_epoch, config.epochs + 1):
+        if mosaic_active and not mosaic_closed and epoch >= close_mosaic_epoch:
+            mosaic_closed = True
+            train_loader = _make_train_loader(train_dataset)
+            if verbose:
+                print(
+                    f"Closing Mosaic augmentation at epoch {epoch}/{config.epochs} "
+                    f"for final clean-mask fine-tuning",
+                    flush=True,
+                )
         t0 = time.perf_counter()
         stats = train_one_epoch(
             model,
@@ -444,6 +477,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument(
+        "--mosaic-prob",
+        type=float,
+        default=0.5,
+        help="Probability of 4-tile Mosaic augmentation during training (0 to disable).",
+    )
+    parser.add_argument(
+        "--close-mosaic-epochs",
+        type=int,
+        default=10,
+        help="Disable Mosaic for the final N epochs to sharpen full-resolution masks.",
+    )
+    parser.add_argument(
         "--no-cache",
         action="store_true",
         help="Disable in-memory uint8 image caching (use for very large datasets >10k imgs).",
@@ -518,6 +563,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         device=args.device,
         checkpoint_dir=args.checkpoint_dir,
         eval_conf_threshold=args.eval_conf,
+        mosaic_prob=0.0 if args.no_augment else args.mosaic_prob,
+        close_mosaic_epochs=args.close_mosaic_epochs,
         weights=args.weights,
         resume=args.resume,
     )
