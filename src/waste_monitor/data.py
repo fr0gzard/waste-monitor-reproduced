@@ -10,8 +10,10 @@ Supports:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -203,21 +205,32 @@ class InstanceAugmenter:
         )
 
 
-def _letterbox_image_uint8(
-    pil_img: Image.Image, target_size: int
-) -> tuple[np.ndarray, float, int, int]:
-    """Aspect-preserving resize + padding to ``target_size x target_size`` uint8 RGB."""
-    orig_w, orig_h = pil_img.size
+def _load_and_letterbox_cv2(
+    img_path: Path, target_size: int, letterbox: bool
+) -> tuple[np.ndarray, int, int, float, int, int]:
+    """Fast OpenCV decode + optional aspect-preserving letterbox to uint8 RGB."""
+    bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        pil_img = Image.open(img_path).convert("RGB")
+        rgb = np.asarray(pil_img, dtype=np.uint8)
+    else:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    orig_h, orig_w = rgb.shape[:2]
+    if not letterbox:
+        resized = cv2.resize(
+            rgb, (target_size, target_size), interpolation=cv2.INTER_LINEAR
+        )
+        return resized, orig_w, orig_h, 0.0, 0, 0
+
     scale = target_size / float(max(orig_w, orig_h))
     nw = max(1, int(round(orig_w * scale)))
     nh = max(1, int(round(orig_h * scale)))
     pad_x = (target_size - nw) // 2
     pad_y = (target_size - nh) // 2
-
-    resized = pil_img.resize((nw, nh), Image.BILINEAR)
-    canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
-    canvas.paste(resized, (pad_x, pad_y))
-    return np.asarray(canvas, dtype=np.uint8), scale, pad_x, pad_y
+    resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.full((target_size, target_size, 3), 114, dtype=np.uint8)
+    canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+    return canvas, orig_w, orig_h, scale, pad_x, pad_y
 
 
 class COCOInstanceDataset(Dataset[InstanceSample]):
@@ -295,25 +308,21 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
             self.warm_cache()
 
     def warm_cache(self) -> None:
-        """Pre-decode and resize all images into compact uint8 memory once."""
-        for idx in range(len(self._images)):
-            if idx not in self._cache:
-                self._cache[idx] = self._load_resized(idx)
+        """Pre-decode and resize all images in parallel into compact uint8 memory."""
+        missing = [i for i in range(len(self._images)) if i not in self._cache]
+        if not missing:
+            return
+        workers = min(8, max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, item in zip(missing, pool.map(self._load_resized, missing)):
+                self._cache[idx] = item
 
     def _load_resized(
         self, idx: int
     ) -> tuple[np.ndarray, int, int, float, int, int]:
         meta = self._images[idx]
         img_path = self.images_dir / meta["file_name"]
-        pil_img = Image.open(img_path).convert("RGB")
-        orig_w, orig_h = pil_img.size
-        S = self.image_size
-        if self.letterbox:
-            img_u8, scale, pad_x, pad_y = _letterbox_image_uint8(pil_img, S)
-        else:
-            img_u8 = np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.uint8)
-            scale, pad_x, pad_y = 0.0, 0, 0
-        return img_u8, orig_w, orig_h, scale, pad_x, pad_y
+        return _load_and_letterbox_cv2(img_path, self.image_size, self.letterbox)
 
     def __len__(self) -> int:
         return len(self._images)
@@ -448,22 +457,20 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
             self.warm_cache()
 
     def warm_cache(self) -> None:
-        for idx in range(len(self._image_paths)):
-            if idx not in self._cache:
-                self._cache[idx] = self._load_resized(idx)
+        missing = [i for i in range(len(self._image_paths)) if i not in self._cache]
+        if not missing:
+            return
+        workers = min(8, max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, item in zip(missing, pool.map(self._load_resized, missing)):
+                self._cache[idx] = item
 
     def _load_resized(
         self, idx: int
     ) -> tuple[np.ndarray, int, int, float, int, int]:
-        pil_img = Image.open(self._image_paths[idx]).convert("RGB")
-        orig_w, orig_h = pil_img.size
-        S = self.image_size
-        if self.letterbox:
-            img_u8, scale, pad_x, pad_y = _letterbox_image_uint8(pil_img, S)
-        else:
-            img_u8 = np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.uint8)
-            scale, pad_x, pad_y = 0.0, 0, 0
-        return img_u8, orig_w, orig_h, scale, pad_x, pad_y
+        return _load_and_letterbox_cv2(
+            self._image_paths[idx], self.image_size, self.letterbox
+        )
 
     def __len__(self) -> int:
         return len(self._image_paths)

@@ -43,8 +43,14 @@ def emov2_5m_config(
     in_channels: int = 3,
     window_size: int = 7,
     drop_path_rate: float = 0.05,
+    layer_scale_init_value: float = 0.1,
 ) -> EMOv2Config:
-    """Return the EMOv2-5M configuration (~5.1M params with 1000-class head)."""
+    """Return the EMOv2-5M configuration (~5.1M params with 1000-class head).
+
+    Uses ``layer_scale_init_value=0.1`` by default so deep Stage 3/4 SEW-MHSA
+    blocks wake up rapidly on small/medium downstream datasets without 300-epoch
+    ImageNet pretraining.
+    """
     return EMOv2Config(
         name="EMOv2-5M",
         in_channels=in_channels,
@@ -57,7 +63,7 @@ def emov2_5m_config(
         attn_stages=(False, False, True, True),
         window_size=window_size,
         drop_path_rate=drop_path_rate,
-        layer_scale_init_value=1e-6,
+        layer_scale_init_value=layer_scale_init_value,
     )
 
 

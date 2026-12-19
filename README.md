@@ -49,7 +49,7 @@ one object from being counted in every frame.
 - `data/` dataset notes; raw data is not committed
 - `docs/` project brief and decisions
 - `models/` model notes; weights are not committed by default
-- `notebooks/` Google Colab / Kaggle GPU training notebook (`train_taco_colab.ipynb`)
+- `notebooks/` Google Colab / Kaggle / Vast.ai GPU training notebooks (`train_taco_colab.ipynb`, `finetune_zerowaste.ipynb`)
 - `reports/` measured results only
 - `src/waste_monitor/` Python package
 - `tests/` unit tests
