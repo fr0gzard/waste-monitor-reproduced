@@ -29,7 +29,13 @@ from waste_monitor import (
     validate_session_split,
 )
 from waste_monitor.export_onnx import EMOv2OnnxExportWrapper
-from waste_monitor.train import TrainConfig, load_checkpoint, save_checkpoint
+from waste_monitor.train import (
+    TrainConfig,
+    fit,
+    load_checkpoint,
+    load_pretrained_weights,
+    save_checkpoint,
+)
 
 
 def _tiny_emov2_config() -> EMOv2Config:
@@ -394,8 +400,57 @@ class TrainingAndPipelineTests(unittest.TestCase):
             self.assertEqual(len(summary.classes), 6)
 
             train_ds = COCOInstanceDataset(root, out_dir / "train.json", image_size=128)
+            cached_ds = COCOInstanceDataset(
+                root, out_dir / "train.json", image_size=128, cache_images=True
+            )
             self.assertEqual(len(train_ds), summary.train_images)
             self.assertEqual(train_ds[0].target.boxes_xyxy.shape, (1, 4))
+            self.assertTrue(torch.equal(train_ds[0].image, cached_ds[0].image))
+
+        # Verify shape-safe transfer learning across different class counts (6 -> 4)
+        src_model = EMOv2InstanceSegmenter(
+            num_classes=6,
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+        )
+        dst_model = EMOv2InstanceSegmenter(
+            num_classes=4,
+            backbone_config=_tiny_emov2_config(),
+            fpn_channels=32,
+            num_protos=8,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = save_checkpoint(
+                Path(tmpdir) / "src6.pt",
+                src_model,
+                torch.optim.AdamW(src_model.parameters(), lr=1e-3),
+                epoch=1,
+                config=TrainConfig(epochs=2, batch_size=2, device="cpu"),
+            )
+            loaded, skipped = load_pretrained_weights(ckpt, dst_model)
+            self.assertGreater(len(loaded), 20)
+            self.assertEqual(len(skipped), 4)  # o2m & o2o cls_pred weight + bias
+            for p1, p2 in zip(src_model.backbone.parameters(), dst_model.backbone.parameters()):
+                self.assertTrue(torch.equal(p1, p2))
+
+            # Verify exact resume continues from epoch 2 without re-running epoch 1
+            ds_tr = DummyInstanceDataset(num_samples=2, image_size=128, seed=1, session_prefix="r_tr")
+            ds_va = DummyInstanceDataset(num_samples=2, image_size=128, seed=2, session_prefix="r_va")
+            hist = fit(
+                src_model,
+                ds_tr,
+                ds_va,
+                TrainConfig(
+                    epochs=2,
+                    batch_size=2,
+                    warmup_epochs=1,
+                    device="cpu",
+                    resume=str(ckpt),
+                ),
+                verbose=False,
+            )
+            self.assertEqual([h.epoch for h in hist], [2])
 
         # Verify flat-tensor ONNX export wrapper shapes
         model = EMOv2InstanceSegmenter(

@@ -203,10 +203,10 @@ class InstanceAugmenter:
         )
 
 
-def _letterbox_image(
+def _letterbox_image_uint8(
     pil_img: Image.Image, target_size: int
 ) -> tuple[np.ndarray, float, int, int]:
-    """Aspect-preserving resize + padding to ``target_size x target_size``."""
+    """Aspect-preserving resize + padding to ``target_size x target_size`` uint8 RGB."""
     orig_w, orig_h = pil_img.size
     scale = target_size / float(max(orig_w, orig_h))
     nw = max(1, int(round(orig_w * scale)))
@@ -217,8 +217,7 @@ def _letterbox_image(
     resized = pil_img.resize((nw, nh), Image.BILINEAR)
     canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
     canvas.paste(resized, (pad_x, pad_y))
-    img_np = np.asarray(canvas, dtype=np.float32) / 255.0
-    return img_np, scale, pad_x, pad_y
+    return np.asarray(canvas, dtype=np.uint8), scale, pad_x, pad_y
 
 
 class COCOInstanceDataset(Dataset[InstanceSample]):
@@ -237,6 +236,9 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
             labels into a small set of bin classes). Categories not in
             ``category_map`` are skipped when the map is provided.
         transform: Optional callable applied to each ``InstanceSample``.
+        cache_images: When ``True``, decodes and resizes each image once into
+            compact uint8 RAM (~0.5 MB/img @ 416 px) to avoid repeated disk
+            JPEG decoding every epoch.
     """
 
     def __init__(
@@ -248,11 +250,14 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
         letterbox: bool = True,
         category_map: Mapping[str, str] | None = None,
         transform: Callable[[InstanceSample], InstanceSample] | None = None,
+        cache_images: bool = False,
     ) -> None:
         self.images_dir = Path(images_dir)
         self.image_size = image_size
         self.letterbox = letterbox
         self.transform = transform
+        self.cache_images = cache_images
+        self._cache: dict[int, tuple[np.ndarray, int, int, float, int, int]] = {}
 
         with Path(annotations_json).open("r", encoding="utf-8") as f:
             coco = json.load(f)
@@ -286,6 +291,30 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
             ):
                 self._anns_by_img[ann["image_id"]].append(ann)
 
+        if self.cache_images:
+            self.warm_cache()
+
+    def warm_cache(self) -> None:
+        """Pre-decode and resize all images into compact uint8 memory once."""
+        for idx in range(len(self._images)):
+            if idx not in self._cache:
+                self._cache[idx] = self._load_resized(idx)
+
+    def _load_resized(
+        self, idx: int
+    ) -> tuple[np.ndarray, int, int, float, int, int]:
+        meta = self._images[idx]
+        img_path = self.images_dir / meta["file_name"]
+        pil_img = Image.open(img_path).convert("RGB")
+        orig_w, orig_h = pil_img.size
+        S = self.image_size
+        if self.letterbox:
+            img_u8, scale, pad_x, pad_y = _letterbox_image_uint8(pil_img, S)
+        else:
+            img_u8 = np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.uint8)
+            scale, pad_x, pad_y = 0.0, 0, 0
+        return img_u8, orig_w, orig_h, scale, pad_x, pad_y
+
     def __len__(self) -> int:
         return len(self._images)
 
@@ -302,22 +331,20 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
 
     def __getitem__(self, idx: int) -> InstanceSample:
         meta = self._images[idx]
-        img_path = self.images_dir / meta["file_name"]
-        pil_img = Image.open(img_path).convert("RGB")
-        orig_w, orig_h = pil_img.size
         S = self.image_size
+        if idx in self._cache:
+            img_u8, orig_w, orig_h, scale, pad_x, pad_y = self._cache[idx]
+        else:
+            img_u8, orig_w, orig_h, scale, pad_x, pad_y = self._load_resized(idx)
+            if self.cache_images:
+                self._cache[idx] = (img_u8, orig_w, orig_h, scale, pad_x, pad_y)
 
+        img_np = img_u8.astype(np.float32) / 255.0
         if self.letterbox:
-            img_np, scale, pad_x, pad_y = _letterbox_image(pil_img, S)
             sx = sy = scale
         else:
-            img_np = (
-                np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.float32)
-                / 255.0
-            )
             sx = S / float(orig_w)
             sy = S / float(orig_h)
-            pad_x = pad_y = 0
 
         boxes: list[list[float]] = []
         labels: list[int] = []
@@ -398,6 +425,7 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
         image_size: int = 416,
         letterbox: bool = True,
         transform: Callable[[InstanceSample], InstanceSample] | None = None,
+        cache_images: bool = False,
     ) -> None:
         self.images_dir = Path(images_dir)
         self.labels_dir = Path(labels_dir)
@@ -405,6 +433,8 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
         self.image_size = image_size
         self.letterbox = letterbox
         self.transform = transform
+        self.cache_images = cache_images
+        self._cache: dict[int, tuple[np.ndarray, int, int, float, int, int]] = {}
 
         self._image_paths = sorted(
             p
@@ -413,6 +443,27 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
         )
         if not self._image_paths:
             raise FileNotFoundError(f"No images found under {self.images_dir}")
+
+        if self.cache_images:
+            self.warm_cache()
+
+    def warm_cache(self) -> None:
+        for idx in range(len(self._image_paths)):
+            if idx not in self._cache:
+                self._cache[idx] = self._load_resized(idx)
+
+    def _load_resized(
+        self, idx: int
+    ) -> tuple[np.ndarray, int, int, float, int, int]:
+        pil_img = Image.open(self._image_paths[idx]).convert("RGB")
+        orig_w, orig_h = pil_img.size
+        S = self.image_size
+        if self.letterbox:
+            img_u8, scale, pad_x, pad_y = _letterbox_image_uint8(pil_img, S)
+        else:
+            img_u8 = np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.uint8)
+            scale, pad_x, pad_y = 0.0, 0, 0
+        return img_u8, orig_w, orig_h, scale, pad_x, pad_y
 
     def __len__(self) -> int:
         return len(self._image_paths)
@@ -431,22 +482,21 @@ class YOLOInstanceDataset(Dataset[InstanceSample]):
         rel = img_path.relative_to(self.images_dir)
         label_path = (self.labels_dir / rel).with_suffix(".txt")
 
-        pil_img = Image.open(img_path).convert("RGB")
-        orig_w, orig_h = pil_img.size
         S = self.image_size
+        if idx in self._cache:
+            img_u8, orig_w, orig_h, scale, pad_x, pad_y = self._cache[idx]
+        else:
+            img_u8, orig_w, orig_h, scale, pad_x, pad_y = self._load_resized(idx)
+            if self.cache_images:
+                self._cache[idx] = (img_u8, orig_w, orig_h, scale, pad_x, pad_y)
 
+        img_np = img_u8.astype(np.float32) / 255.0
         if self.letterbox:
-            img_np, scale, pad_x, pad_y = _letterbox_image(pil_img, S)
             eff_w = orig_w * scale
             eff_h = orig_h * scale
         else:
-            img_np = (
-                np.asarray(pil_img.resize((S, S), Image.BILINEAR), dtype=np.float32)
-                / 255.0
-            )
             eff_w = float(S)
             eff_h = float(S)
-            pad_x = pad_y = 0
 
         boxes: list[list[float]] = []
         labels: list[int] = []

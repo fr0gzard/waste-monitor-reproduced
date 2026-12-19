@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import math
+import os
 from pathlib import Path
+import time
 from typing import Sequence
 
 import torch
@@ -27,10 +30,11 @@ from .models import EMOv2InstanceSegmenter, emov2_5m_config
 class TrainConfig:
     """Hyperparameters and runtime settings for training."""
 
-    epochs: int = 50
+    epochs: int = 60
     batch_size: int = 8
     lr: float = 1e-3
     weight_decay: float = 1e-4
+    warmup_epochs: int = 3
     input_size_px: int = 416
     grad_clip_norm: float = 5.0
     device: str = "auto"  # "auto", "cuda", or "cpu"
@@ -38,7 +42,9 @@ class TrainConfig:
     seed: int = 42
     num_workers: int = 0
     checkpoint_dir: str | None = None
-    eval_conf_threshold: float = 0.25
+    eval_conf_threshold: float = 0.05
+    weights: str | None = None
+    resume: str | None = None
 
 
 @dataclass
@@ -62,6 +68,15 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _lr_multiplier(epoch_idx: int, total_epochs: int, warmup_epochs: int) -> float:
+    """Linear warmup (0.1x -> 1.0x) followed by cosine decay down to 0.01x."""
+    if warmup_epochs > 0 and epoch_idx < warmup_epochs:
+        return 0.1 + 0.9 * (float(epoch_idx + 1) / float(warmup_epochs))
+    decay_steps = max(1, total_epochs - warmup_epochs)
+    progress = min(1.0, max(0.0, float(epoch_idx - warmup_epochs) / float(decay_steps)))
+    return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def train_one_epoch(
@@ -119,7 +134,7 @@ def evaluate_model(
     *,
     device: torch.device,
     epoch: int,
-    conf_threshold: float = 0.25,
+    conf_threshold: float = 0.05,
     nms_threshold: float = 0.5,
     mask_nms_threshold: float | None = 0.5,
 ) -> tuple[EpochStats, DetectionMetrics]:
@@ -167,6 +182,7 @@ def save_checkpoint(
     epoch: int,
     config: TrainConfig,
     extra: dict | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
 ) -> Path:
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -174,6 +190,7 @@ def save_checkpoint(
         "epoch": epoch,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
         "backbone_config": asdict(model.backbone.config),
         "class_names": model.class_names,
         "train_config": asdict(config),
@@ -188,13 +205,51 @@ def load_checkpoint(
     model: EMOv2InstanceSegmenter,
     optimizer: torch.optim.Optimizer | None = None,
     *,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     device: str | torch.device = "cpu",
 ) -> dict:
+    """Exact checkpoint load (same architecture & class count) for resuming or eval."""
     payload = torch.load(path, map_location=device, weights_only=False)
     model.load_state_dict(payload["model_state_dict"])
     if optimizer is not None and "optimizer_state_dict" in payload:
         optimizer.load_state_dict(payload["optimizer_state_dict"])
+    if (
+        scheduler is not None
+        and payload.get("scheduler_state_dict") is not None
+    ):
+        scheduler.load_state_dict(payload["scheduler_state_dict"])
     return payload
+
+
+def load_pretrained_weights(
+    path: str | Path,
+    model: EMOv2InstanceSegmenter,
+    *,
+    device: str | torch.device = "cpu",
+) -> tuple[list[str], list[str]]:
+    """Shape-safe transfer-learning loader (works across different class counts).
+
+    Loads every matching tensor (backbone, PANet neck, ProtoMaskHead, box/mask
+    towers) and skips tensors whose shape differs (e.g. ``cls_pred`` when moving
+    from 6 TACO classes to a new dataset's class count).
+    """
+    payload = torch.load(path, map_location=device, weights_only=False)
+    src_state = payload.get("model_state_dict", payload)
+    dst_state = model.state_dict()
+
+    loaded_keys: list[str] = []
+    skipped_keys: list[str] = []
+    filtered: dict[str, torch.Tensor] = {}
+
+    for key, val in src_state.items():
+        if key in dst_state and tuple(dst_state[key].shape) == tuple(val.shape):
+            filtered[key] = val
+            loaded_keys.append(key)
+        else:
+            skipped_keys.append(key)
+
+    model.load_state_dict(filtered, strict=False)
+    return loaded_keys, skipped_keys
 
 
 def fit(
@@ -205,16 +260,18 @@ def fit(
     *,
     verbose: bool = True,
 ) -> list[EpochStats]:
-    """Run full train/eval loop with AdamW + cosine annealing and best-mask checkpointing."""
+    """Run full train/eval loop with warmup + cosine annealing, resume, and best checkpointing."""
     seed_everything(config.seed)
     device = resolve_device(config.device)
     model = model.to(device)
 
+    use_persistent = config.num_workers > 0
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.batch_size,
         shuffle=True,
         num_workers=config.num_workers,
+        persistent_workers=use_persistent,
         collate_fn=collate_instance_batch,
         pin_memory=device.type == "cuda",
     )
@@ -223,6 +280,7 @@ def fit(
         batch_size=config.batch_size,
         shuffle=False,
         num_workers=config.num_workers,
+        persistent_workers=use_persistent,
         collate_fn=collate_instance_batch,
         pin_memory=device.type == "cuda",
     )
@@ -231,14 +289,38 @@ def fit(
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.lr, weight_decay=config.weight_decay
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(config.epochs, 1)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda ep: _lr_multiplier(ep, config.epochs, config.warmup_epochs),
     )
 
-    history: list[EpochStats] = []
+    start_epoch = 1
     best_mask_map50 = -1.0
 
-    for epoch in range(1, config.epochs + 1):
+    if config.resume is not None:
+        payload = load_checkpoint(
+            config.resume, model, optimizer, scheduler=scheduler, device=device
+        )
+        start_epoch = int(payload.get("epoch", 0)) + 1
+        best_mask_map50 = float(payload.get("extra", {}).get("mask_map50", -1.0))
+        if verbose:
+            print(
+                f"Resumed from {config.resume} at epoch {start_epoch}/{config.epochs} "
+                f"(prev best mask_mAP50={max(best_mask_map50, 0.0):.3f})",
+                flush=True,
+            )
+    elif config.weights is not None:
+        loaded, skipped = load_pretrained_weights(config.weights, model, device=device)
+        if verbose:
+            print(
+                f"Loaded {len(loaded)} tensors from {config.weights} "
+                f"(skipped {len(skipped)} mismatched/head tensors)",
+                flush=True,
+            )
+
+    history: list[EpochStats] = []
+    for epoch in range(start_epoch, config.epochs + 1):
+        t0 = time.perf_counter()
         stats = train_one_epoch(
             model,
             train_loader,
@@ -249,6 +331,7 @@ def fit(
             use_amp=config.use_amp,
             grad_clip_norm=config.grad_clip_norm,
         )
+        cur_lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
         history.append(stats)
 
@@ -260,9 +343,10 @@ def fit(
             epoch=epoch,
             conf_threshold=config.eval_conf_threshold,
         )
+        elapsed = time.perf_counter() - t0
         if verbose:
             print(
-                f"Epoch {epoch:03d}/{config.epochs:03d} | "
+                f"Epoch {epoch:03d}/{config.epochs:03d} ({elapsed:4.1f}s, lr={cur_lr:.2e}) | "
                 f"train_loss={stats.total_loss:.4f} | "
                 f"val_loss={val_stats.total_loss:.4f} | "
                 f"box_mAP50={val_metrics.box_map50:.3f} | "
@@ -278,15 +362,35 @@ def fit(
                 "mask_map50": val_metrics.mask_map50,
             }
             save_checkpoint(
-                ckpt_dir / "last.pt", model, optimizer, epoch, config, extra=extra
+                ckpt_dir / "last.pt",
+                model,
+                optimizer,
+                epoch,
+                config,
+                extra=extra,
+                scheduler=scheduler,
             )
             if val_metrics.mask_map50 >= best_mask_map50:
                 best_mask_map50 = val_metrics.mask_map50
                 save_checkpoint(
-                    ckpt_dir / "best.pt", model, optimizer, epoch, config, extra=extra
+                    ckpt_dir / "best.pt",
+                    model,
+                    optimizer,
+                    epoch,
+                    config,
+                    extra=extra,
+                    scheduler=scheduler,
                 )
 
     return history
+
+
+def _default_num_workers() -> int:
+    # Multiprocessing DataLoader is fast on Linux GPU servers (Vast.ai / Colab)
+    # and safest at 0 on Windows.
+    if os.name == "nt":
+        return 0
+    return min(4, max(0, (os.cpu_count() or 2) - 1))
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -306,19 +410,41 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated class names (required for --format yolo)",
     )
     parser.add_argument("--image-size", type=int, default=416)
-    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--warmup-epochs", type=int, default=3)
+    parser.add_argument("--eval-conf", type=float, default=0.05)
+    parser.add_argument("--num-workers", type=int, default=_default_num_workers())
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--checkpoint-dir", type=str, default="models/emov2_5m_run")
+    parser.add_argument(
+        "--weights",
+        type=str,
+        default=None,
+        help="Pretrained checkpoint (.pt) for shape-safe fine-tuning / transfer learning.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Checkpoint (.pt) to resume exact model, optimizer, scheduler, and epoch.",
+    )
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable in-memory uint8 image caching (use for very large datasets >10k imgs).",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_arg_parser().parse_args(argv)
     train_transform = None if args.no_augment else InstanceAugmenter()
+    cache = not args.no_cache
 
+    t_load = time.perf_counter()
     if args.format == "coco":
         if not args.train_ann or not args.val_ann:
             raise SystemExit("--train-ann and --val-ann are required for --format coco")
@@ -327,11 +453,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.train_ann,
             image_size=args.image_size,
             transform=train_transform,
+            cache_images=cache,
         )
         val_ds = COCOInstanceDataset(
             args.val_images,
             args.val_ann,
             image_size=args.image_size,
+            cache_images=cache,
         )
     else:
         if not args.train_labels or not args.val_labels or not args.classes:
@@ -345,15 +473,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             class_names,
             image_size=args.image_size,
             transform=train_transform,
+            cache_images=cache,
         )
         val_ds = YOLOInstanceDataset(
             args.val_images,
             args.val_labels,
             class_names,
             image_size=args.image_size,
+            cache_images=cache,
         )
 
     validate_session_split(train_ds.session_ids(), val_ds.session_ids())
+    if cache:
+        print(
+            f"Cached {len(train_ds)} train + {len(val_ds)} val images @ {args.image_size} px "
+            f"in {time.perf_counter() - t_load:.1f}s",
+            flush=True,
+        )
 
     model = EMOv2InstanceSegmenter(
         num_classes=len(train_ds.class_names),
@@ -364,9 +500,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
+        warmup_epochs=args.warmup_epochs,
         input_size_px=args.image_size,
+        num_workers=args.num_workers,
         device=args.device,
         checkpoint_dir=args.checkpoint_dir,
+        eval_conf_threshold=args.eval_conf,
+        weights=args.weights,
+        resume=args.resume,
     )
     fit(model, train_ds, val_ds, cfg)
     lat = measure_latency(
