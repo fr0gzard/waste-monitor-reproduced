@@ -293,6 +293,11 @@ h1 {
   color: #fbbf24;
 }
 
+.status-ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--ok);
+}
+
 /* Sections */
 .section {
   padding: 3.75rem 0;

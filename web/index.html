@@ -79,7 +79,7 @@
             </div>
             <div>
               <dt>Benchmark Status</dt>
-              <dd><span class="status-pill status-pending">Awaiting real dataset training</span></dd>
+              <dd><span class="status-pill status-ok">TACO 640px baseline logged (26.4 FPS T4)</span></dd>
             </div>
           </dl>
         </aside>
@@ -404,18 +404,30 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>EMOv2-5M + PANet (C3k2) + O2O</strong></td>
+                  <td>
+                    <strong>EMOv2-5M + PANet (C3k2) + O2O</strong>
+                    <div class="muted small">From scratch · TACO 6-class batch-disjoint test (93 imgs) · commit <code>3488607</code></div>
+                  </td>
                   <td class="mono">5.47M</td>
-                  <td class="mono">416 / 640 px</td>
-                  <td class="muted">Pending real dataset</td>
-                  <td class="muted">Pending real dataset</td>
-                  <td class="muted">Pending trained checkpoint</td>
+                  <td class="mono">640 px</td>
+                  <td class="mono">0.063 <span class="muted small">(val 0.074)</span></td>
+                  <td class="mono">0.057 <span class="muted small">(val 0.080)</span></td>
+                  <td class="mono">37.9 ms mean / 43.7 ms p95 (26.4 FPS, Tesla T4)</td>
+                  <td class="muted">Vision-only run</td>
+                </tr>
+                <tr>
+                  <td>EMOv2-5M Fine-Tuned (ZeroWaste-f, 3k imgs)</td>
+                  <td class="mono">5.47M</td>
+                  <td class="mono">640 px</td>
+                  <td class="muted">Next experiment</td>
+                  <td class="muted">Next experiment</td>
+                  <td class="muted">Pending run</td>
                   <td class="muted">Pending evaluation</td>
                 </tr>
                 <tr>
-                  <td>Lightweight Baseline (TBD)</td>
+                  <td>Lightweight Baseline (Same Split)</td>
                   <td class="mono">—</td>
-                  <td class="mono">Same split</td>
+                  <td class="mono">640 px</td>
                   <td class="muted">Pending baseline</td>
                   <td class="muted">Pending baseline</td>
                   <td class="muted">Same test device</td>
