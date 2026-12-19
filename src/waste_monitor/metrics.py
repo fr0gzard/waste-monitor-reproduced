@@ -106,30 +106,39 @@ def _evaluate_class_iou_matrix(
     mode: str,
     iou_thresholds: Sequence[float],
 ) -> ClassMetrics:
-    # Gather per-image GT and predictions for this class
-    gt_by_img: dict[int, torch.Tensor] = {}
+    # Precompute pairwise IoU ONCE per image (batched matmul instead of 1-by-1
+    # recomputation inside the 10-threshold loop).
     total_gt = 0
-    # Each prediction item: (score, img_idx, pred_tensor)
-    preds: list[tuple[float, int, torch.Tensor]] = []
+    # Each prediction item: (score, img_idx, ious_vs_img_gts_np_or_None)
+    preds: list[tuple[float, int, np.ndarray | None]] = []
 
     for img_idx, (pred, tgt) in enumerate(zip(predictions, targets)):
         gt_sel = tgt.labels == class_id
-        if mode == "box":
-            gt_items = tgt.boxes_xyxy[gt_sel].detach().cpu().float()
-        else:
-            gt_items = tgt.masks[gt_sel].detach().cpu().float()
-        gt_by_img[img_idx] = gt_items
-        total_gt += int(gt_items.shape[0])
+        num_gt = int(gt_sel.sum().item())
+        total_gt += num_gt
 
         pred_sel = pred.class_ids.detach().cpu() == class_id
         scores = pred.scores.detach().cpu()[pred_sel]
-        pred_items = (
-            pred.boxes_xyxy.detach().cpu().float()[pred_sel]
-            if mode == "box"
-            else pred.masks.detach().cpu().float()[pred_sel]
-        )
-        for j in range(scores.shape[0]):
-            preds.append((float(scores[j].item()), img_idx, pred_items[j : j + 1]))
+        num_pred = int(scores.shape[0])
+        if num_pred == 0:
+            continue
+
+        if num_gt == 0:
+            for j in range(num_pred):
+                preds.append((float(scores[j].item()), img_idx, None))
+            continue
+
+        if mode == "box":
+            gt_items = tgt.boxes_xyxy[gt_sel].detach().cpu().float()
+            pred_items = pred.boxes_xyxy.detach().cpu().float()[pred_sel]
+            iou_mat = box_iou(pred_items, gt_items).numpy()
+        else:
+            gt_items = tgt.masks[gt_sel].detach().cpu()
+            pred_items = pred.masks.detach().cpu()[pred_sel]
+            iou_mat = mask_iou(pred_items, gt_items).numpy()
+
+        for j in range(num_pred):
+            preds.append((float(scores[j].item()), img_idx, iou_mat[j]))
 
     preds.sort(key=lambda x: x[0], reverse=True)
     pred_count = len(preds)
@@ -150,23 +159,19 @@ def _evaluate_class_iou_matrix(
     tp50 = 0
     fp50 = 0
     for thr in iou_thresholds:
-        matched_gt: dict[int, set[int]] = {i: set() for i in gt_by_img}
+        matched_gt: dict[int, set[int]] = {}
         tps = np.zeros(pred_count, dtype=np.float64)
         fps = np.zeros(pred_count, dtype=np.float64)
 
-        for p_idx, (_, img_idx, p_tensor) in enumerate(preds):
-            gt_items = gt_by_img[img_idx]
-            if gt_items.shape[0] == 0:
+        for p_idx, (_, img_idx, iou_row) in enumerate(preds):
+            if iou_row is None:
                 fps[p_idx] = 1.0
                 continue
-            ious = (
-                box_iou(p_tensor, gt_items)[0]
-                if mode == "box"
-                else mask_iou(p_tensor, gt_items)[0]
-            )
-            best_iou, best_gt = float(ious.max().item()), int(ious.argmax().item())
-            if best_iou >= thr and best_gt not in matched_gt[img_idx]:
-                matched_gt[img_idx].add(best_gt)
+            best_gt = int(iou_row.argmax())
+            best_iou = float(iou_row[best_gt])
+            used = matched_gt.setdefault(img_idx, set())
+            if best_iou >= thr and best_gt not in used:
+                used.add(best_gt)
                 tps[p_idx] = 1.0
             else:
                 fps[p_idx] = 1.0
