@@ -21,9 +21,10 @@ Then open `http://localhost:8080` in your browser.
 2. **Real offline video & events:** Replace `web/demo-data.js` with JSON
    exported from `WasteMonitorPipeline.run_sequence(...)` (keeping
    `sensor_source` set to `"recorded"` or `"simulated"`).
-3. **In-browser EMOv2-5M inference:** Export trained `best.pt` to
-   `web/models/emov2_5m.onnx` and wire `onnxruntime-web` into the `#onnx-dropzone`
-   handler in `web/app.js`.
+3. **In-browser EMOv2-5M inference (ready now):** Click **Load `.onnx` Model** in the
+   ONNX Runtime Web Lab (`web/onnx-lab.js`) to load your exported `zerowaste_emov2_5m.onnx`
+   directly from disk, or copy it to `web/models/zerowaste_emov2_5m.onnx` for automatic
+   loading when the page opens.
 
 ## Free static deployment
 

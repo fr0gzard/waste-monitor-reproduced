@@ -16,6 +16,7 @@ runs/
 *.pt
 *.pth
 *.onnx
+*.onnx.data
 *.engine
 *.ckpt
 

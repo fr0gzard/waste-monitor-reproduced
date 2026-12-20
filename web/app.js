@@ -1,6 +1,7 @@
 import { initArchitectureDiagram } from "./arch-diagram.js";
 import { DEMO_SESSION, FUSER_SCENARIOS } from "./demo-data.js";
 import { EventFuser } from "./fuser.js";
+import { initOnnxLab } from "./onnx-lab.js";
 
 // --- Elements ---
 const visionCanvas = document.getElementById("vision-canvas");
@@ -30,12 +31,6 @@ const valMinWeight = document.getElementById("val-min-weight");
 const valMaxGap = document.getElementById("val-max-gap");
 const fuserSummary = document.getElementById("fuser-summary");
 const fuserScenariosEl = document.getElementById("fuser-scenarios");
-
-// ONNX slot preview elements
-const btnUpload = document.getElementById("btn-upload-preview");
-const imageUpload = document.getElementById("image-upload");
-const uploadedPreview = document.getElementById("uploaded-preview");
-const onnxStatus = document.getElementById("onnx-status");
 
 // --- Demo Playback State ---
 let currentTime = 0;
@@ -434,22 +429,9 @@ function renderFuserPlayground() {
 sliderMinWeight.addEventListener("input", renderFuserPlayground);
 sliderMaxGap.addEventListener("input", renderFuserPlayground);
 
-// --- Local Image Preview in ONNX Slot ---
-btnUpload.addEventListener("click", () => imageUpload.click());
-imageUpload.addEventListener("change", () => {
-  const file = imageUpload.files && imageUpload.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    uploadedPreview.src = String(reader.result);
-    uploadedPreview.hidden = false;
-    onnxStatus.textContent = `Loaded "${file.name}" — export trained EMOv2-5M to web/models/emov2_5m.onnx to run live in-browser masks.`;
-  };
-  reader.readAsDataURL(file);
-});
-
 // Boot
 initArchitectureDiagram();
+initOnnxLab();
 renderFuserPlayground();
 renderDashboard(0);
 requestAnimationFrame(tick);

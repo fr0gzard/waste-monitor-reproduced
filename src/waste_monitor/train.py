@@ -11,12 +11,14 @@ import time
 from typing import Sequence
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from .data import (
     COCOInstanceDataset,
     InstanceAugmenter,
     InstanceSample,
+    InstanceTarget,
     MosaicDataset,
     YOLOInstanceDataset,
     collate_instance_batch,
@@ -129,6 +131,25 @@ def train_one_epoch(
     )
 
 
+def _compact_eval_masks(masks: torch.Tensor, max_side: int = 160) -> torch.Tensor:
+    """Move binary masks to CPU bool and cap side length at prototype resolution.
+
+    Keeps validation/test CPU RAM under ~1.5 GB even for 1,000+ 640 px images
+    while preserving native stride-4 prototype mask fidelity.
+    """
+    h, w = int(masks.shape[-2]), int(masks.shape[-1])
+    if h <= max_side and w <= max_side:
+        return (masks.detach() > 0.5).cpu()
+    if masks.shape[0] == 0:
+        return torch.zeros((0, max_side, max_side), dtype=torch.bool)
+    resized = F.interpolate(
+        masks.detach().float().unsqueeze(1),
+        size=(max_side, max_side),
+        mode="nearest",
+    ).squeeze(1)
+    return (resized > 0.5).cpu()
+
+
 @torch.no_grad()
 def evaluate_model(
     model: EMOv2InstanceSegmenter,
@@ -163,20 +184,28 @@ def evaluate_model(
             nms_threshold=nms_threshold,
             mask_nms_threshold=mask_nms_threshold,
         )
-        # Move predictions to CPU bool masks immediately and drop unused float32
-        # mask_probs so validation never accumulates GPU VRAM across batches.
+        # Move compact bool masks to CPU immediately and drop unused float32
+        # mask_probs so validation never accumulates GPU VRAM or 30+ GB CPU RAM.
         empty_probs = torch.empty((0, 0, 0), dtype=torch.float32)
-        for p in preds:
+        for p, t in zip(preds, targets):
             all_preds.append(
                 FrameDetections(
                     boxes_xyxy=p.boxes_xyxy.detach().cpu(),
                     scores=p.scores.detach().cpu(),
                     class_ids=p.class_ids.detach().cpu(),
-                    masks=p.masks.detach().cpu(),
+                    masks=_compact_eval_masks(p.masks),
                     mask_probs=empty_probs,
                 )
             )
-        all_targets.extend(targets)
+            all_targets.append(
+                InstanceTarget(
+                    boxes_xyxy=t.boxes_xyxy,
+                    labels=t.labels,
+                    masks=_compact_eval_masks(t.masks),
+                    session_id=t.session_id,
+                    image_id=t.image_id,
+                )
+            )
 
     denom = max(steps, 1)
     stats = EpochStats(
@@ -331,7 +360,10 @@ def fit(
             config.resume, model, optimizer, scheduler=scheduler, device=device
         )
         start_epoch = int(payload.get("epoch", 0)) + 1
-        best_mask_map50 = float(payload.get("extra", {}).get("mask_map50", -1.0))
+        extra_ckpt = payload.get("extra", {})
+        best_mask_map50 = float(
+            extra_ckpt.get("best_mask_map50", extra_ckpt.get("mask_map50", -1.0))
+        )
         if verbose:
             print(
                 f"Resumed from {config.resume} at epoch {start_epoch}/{config.epochs} "
@@ -401,10 +433,14 @@ def fit(
 
         if config.checkpoint_dir is not None:
             ckpt_dir = Path(config.checkpoint_dir)
+            is_best = val_metrics.mask_map50 >= best_mask_map50
+            if is_best:
+                best_mask_map50 = val_metrics.mask_map50
             extra = {
                 "val_loss": val_stats.total_loss,
                 "box_map50": val_metrics.box_map50,
                 "mask_map50": val_metrics.mask_map50,
+                "best_mask_map50": best_mask_map50,
             }
             save_checkpoint(
                 ckpt_dir / "last.pt",
@@ -415,8 +451,7 @@ def fit(
                 extra=extra,
                 scheduler=scheduler,
             )
-            if val_metrics.mask_map50 >= best_mask_map50:
-                best_mask_map50 = val_metrics.mask_map50
+            if is_best:
                 save_checkpoint(
                     ckpt_dir / "best.pt",
                     model,

@@ -81,15 +81,21 @@ def export_checkpoint_to_onnx(
     dest = Path(onnx_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    torch.onnx.export(
-        wrapper,
-        (dummy,),
-        str(dest),
-        opset_version=opset,
-        input_names=["images"],
-        output_names=["cls_logits", "boxes_xyxy", "mask_coeffs", "prototypes"],
-        do_constant_folding=True,
-    )
+    export_kwargs: dict[str, object] = {
+        "opset_version": opset,
+        "input_names": ["images"],
+        "output_names": ["cls_logits", "boxes_xyxy", "mask_coeffs", "prototypes"],
+        "do_constant_folding": True,
+    }
+    import inspect
+
+    sig_params = inspect.signature(torch.onnx.export).parameters
+    if "dynamo" in sig_params:
+        # Use TorchScript exporter so export produces a single self-contained .onnx
+        # file (required for browser onnxruntime-web) without requiring onnxscript.
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(wrapper, (dummy,), str(dest), **export_kwargs)
     return dest
 
 

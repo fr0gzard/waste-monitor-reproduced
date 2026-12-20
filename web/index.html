@@ -79,7 +79,7 @@
             </div>
             <div>
               <dt>Benchmark Status</dt>
-              <dd><span class="status-pill status-ok">TACO 640px baseline logged (26.4 FPS T4)</span></dd>
+              <dd><span class="status-pill status-ok">ZeroWaste-f 640px logged (0.299 Mask mAP@50 · 24.5 FPS T4)</span></dd>
             </div>
           </dl>
         </aside>
@@ -355,23 +355,44 @@
 
         <div class="card onnx-card">
           <div>
-            <span class="card-kicker">Browser Inference Slot (Zero Server Cost)</span>
+            <span class="card-kicker">Browser Inference Lab (Zero Server Cost)</span>
             <h3>Live Image Segmentation via ONNX Runtime Web</h3>
             <p class="muted">
-              Once <code>best.pt</code> is trained on a real waste dataset and exported to
-              <code>web/models/emov2_5m.onnx</code> (~21 MB FP32 / ~6 MB INT8), visitors will be
-              able to drop any waste photo here and run EMOv2-5M directly in WebGPU / WASM.
+              Run your exported <code>zerowaste_emov2_5m.onnx</code> (or any fine-tuned
+              <code>EMOv2-5M</code> ONNX export) 100% client-side in WASM — zero backend required.
+              Drop a local <code>.onnx</code> file (or place it at
+              <code>web/models/zerowaste_emov2_5m.onnx</code> for auto-load), upload any waste
+              photo, and adjust the confidence threshold live.
             </p>
+            <div class="onnx-controls">
+              <input id="onnx-file-input" type="file" accept=".onnx,.data" multiple hidden />
+              <input id="image-upload" type="file" accept="image/*" hidden />
+              <button class="btn btn-primary btn-sm" id="btn-load-onnx" type="button">
+                Load .onnx Model
+              </button>
+              <button class="btn btn-ghost btn-sm" id="btn-upload-preview" type="button">
+                Upload Waste Photo
+              </button>
+              <select id="onnx-class-preset" aria-label="Model class preset">
+                <option value="zerowaste" selected>ZeroWaste-f (4 classes)</option>
+                <option value="taco">TACO (6 classes)</option>
+                <option value="generic">Generic (class_0…N)</option>
+              </select>
+            </div>
+            <div class="slider-group onnx-slider-wrap">
+              <div class="slider-label">
+                <label for="onnx-conf-slider"><code>conf_threshold</code> (live filter)</label>
+                <span class="mono" id="onnx-conf-val">0.35</span>
+              </div>
+              <input id="onnx-conf-slider" type="range" min="0.05" max="0.80" step="0.05" value="0.35" />
+            </div>
+            <div class="class-counts" id="onnx-metrics"></div>
           </div>
           <div class="onnx-dropzone" id="onnx-dropzone">
-            <input id="image-upload" type="file" accept="image/*" hidden />
-            <button class="btn btn-ghost" id="btn-upload-preview" type="button">
-              Preview Local Image
-            </button>
             <span class="muted small" id="onnx-status">
-              Model weights not exported yet — local image preview mode active.
+              Load <code>zerowaste_emov2_5m.onnx</code> and any waste photo to render live EMOv2-5M masks here.
             </span>
-            <img id="uploaded-preview" class="uploaded-preview" alt="Uploaded preview" hidden />
+            <canvas id="onnx-canvas" class="onnx-canvas" width="640" height="640" hidden></canvas>
           </div>
         </div>
       </div>
@@ -405,6 +426,30 @@
               <tbody>
                 <tr>
                   <td>
+                    <strong>EMOv2-5M + PANet (C3k2) + O2O (NMS-Free)</strong>
+                    <div class="muted small">ZeroWaste-f 4-class MRF test (929 unseen imgs) · TACO warm-start · commit <code>9a53f39</code> · cardboard <code>0.513</code>, soft_plastic <code>0.400</code></div>
+                  </td>
+                  <td class="mono">5.47M</td>
+                  <td class="mono">640 px</td>
+                  <td class="mono"><strong>0.271</strong> <span class="muted small">(50:95 0.161)</span></td>
+                  <td class="mono"><strong>0.282</strong> <span class="muted small">(50:95 0.165)</span></td>
+                  <td class="mono">40.7 ms mean / 41.8 ms p95 (24.5 FPS, Tesla T4)</td>
+                  <td class="muted">Vision-only run</td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>EMOv2-5M + PANet (C3k2) + O2M (+ NMS)</strong>
+                    <div class="muted small">Same ZeroWaste-f checkpoint (Epoch 52) · 929 unseen MRF test imgs · commit <code>9a53f39</code></div>
+                  </td>
+                  <td class="mono">5.47M</td>
+                  <td class="mono">640 px</td>
+                  <td class="mono"><strong>0.291</strong> <span class="muted small">(50:95 0.172)</span></td>
+                  <td class="mono"><strong>0.299</strong> <span class="muted small">(50:95 0.175)</span></td>
+                  <td class="mono">Same backbone + NMS</td>
+                  <td class="muted">Vision-only run</td>
+                </tr>
+                <tr>
+                  <td>
                     <strong>EMOv2-5M + PANet (C3k2) + O2O</strong>
                     <div class="muted small">From scratch · TACO 6-class batch-disjoint test (93 imgs) · commit <code>3488607</code></div>
                   </td>
@@ -416,11 +461,11 @@
                   <td class="muted">Vision-only run</td>
                 </tr>
                 <tr>
-                  <td>EMOv2-5M Fine-Tuned (ZeroWaste-f, 3k imgs)</td>
+                  <td>EMOv2-5M Fine-Tuned (Clean Roboflow COCO-Seg)</td>
                   <td class="mono">5.47M</td>
                   <td class="mono">640 px</td>
-                  <td class="muted">Next experiment</td>
-                  <td class="muted">Next experiment</td>
+                  <td class="muted">Notebook ready</td>
+                  <td class="muted">Notebook ready</td>
                   <td class="muted">Pending run</td>
                   <td class="muted">Pending evaluation</td>
                 </tr>
