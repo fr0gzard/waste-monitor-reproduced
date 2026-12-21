@@ -276,6 +276,25 @@ class COCOInstanceDataset(Dataset[InstanceSample]):
             coco = json.load(f)
 
         categories = sorted(coco["categories"], key=lambda c: c["id"])
+        # Roboflow COCO exports insert a dummy root category with
+        # supercategory == "none" and zero annotations. Drop unused root
+        # placeholders so they never add a 0.0 AP ghost class.
+        used_cat_ids = {
+            ann["category_id"]
+            for ann in coco["annotations"]
+            if not ann.get("iscrowd", 0)
+        }
+        filtered_categories = [
+            c
+            for c in categories
+            if not (
+                str(c.get("supercategory", "")).lower() == "none"
+                and c["id"] not in used_cat_ids
+            )
+        ]
+        if filtered_categories:
+            categories = filtered_categories
+
         if category_map is not None:
             target_names = sorted(set(category_map.values()))
             self.class_names = tuple(target_names)
